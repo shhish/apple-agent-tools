@@ -2,10 +2,7 @@
 
 # apple-agent-tools
 
-**Command-line tools that help Claude Code and Codex build better Apple apps.**
-
-Coding agents remember an older SwiftUI, invent SF Symbols and can't fold an iPhone Duo.<br/>
-These give them Apple's current docs, a design check that explains itself, and hands on the simulator.
+**What I give Claude and Codex when they work on my Apple apps.**
 
 [![MIT](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 ![Python 3.11+](https://img.shields.io/badge/Python-3.11+-3776AB?style=flat-square&logo=python&logoColor=white)
@@ -16,7 +13,9 @@ These give them Apple's current docs, a design check that explains itself, and h
 
 </div>
 
----
+I want my apps to follow Apple's guidelines, and the agents weren't always doing that. So now they have a copy of the guidelines and the docs to read, and something checks the code afterwards.
+
+There are also two commands for folding and touching an iPhone Duo simulator.
 
 <p align="center">
   <picture>
@@ -45,11 +44,11 @@ These give them Apple's current docs, a design check that explains itself, and h
   </picture>
 </p>
 
-- **Every finding says why, and what to use instead.** An agent can fix it without a second question.
-- **Real symbol names.** The lint reads the SF Symbols list on your Mac, so a typo like `plus.cirle` fails before it ships as a blank icon.
-- **Works on an app with history.** Record today's faults as a baseline, and only new ones fail.
-- **Exceptions need a reason,** written next to the code or in a file, so the next agent knows it was on purpose.
-- **Docs that notice change.** `hig sync` keeps a diff of what Apple edited and flags the pages design rules are usually built on.
+- **Findings.** Each one says why it matters and what to use instead.
+- **Symbols.** It checks names against the SF Symbols list on your Mac. A wrong one, like `plus.cirle`, draws nothing in the app.
+- **Older apps.** You can record the faults an app already has, and then only new ones fail.
+- **Exceptions.** You can turn a rule off for one line or one file, but you have to say why.
+- **Changes.** `hig sync` keeps a record of what Apple edited since the last time.
 
 ## Quick start
 
@@ -61,7 +60,7 @@ hig sync                          # about 180 pages, under a minute
 apple-design-lint path/to/MyApp
 ```
 
-Nothing to install beyond Python 3.11 or newer. The two `duo-` tools compile a small helper with Xcode the first time.
+It needs Python 3.11 or newer and nothing else. The two `duo-` tools compile a small helper with Xcode the first time.
 
 > [!NOTE]
 > The docs are for your own reference and stay in `~/Library/Caches/apple-docs` (`APPLE_DOCS_DIR` moves them). They are Apple's copyright, so don't commit or republish them.
@@ -91,7 +90,7 @@ Paste this into your project's `CLAUDE.md` or `AGENTS.md`:
 | App Intents and Siri | Deprecated `openAppWhenRun`, tool intents without descriptions, invalid app skills |
 | Foundation Models | No availability check, a fixed context size, prompts without evaluations |
 
-`apple-design-lint --rules` prints all 69 with the reason and the fix. 42 are errors and 27 are advice, which never fails a run. The rules are opinionated: they follow the HIG closely and prefer system controls. [The guide](docs/design-lint.md) covers exceptions, baselines and CI.
+`apple-design-lint --rules` prints all 69 with the reason and the fix. 42 are errors and 27 are advice, which never fails a run. They follow Apple's guidelines and my own taste, so you may not agree with all of them. [The guide](docs/design-lint.md) covers exceptions, baselines and CI.
 </details>
 
 <details>
