@@ -1,0 +1,2272 @@
+#!/usr/bin/env python3
+"""Static Swift design and Apple API correctness checks.
+
+Source heuristics complement screenshot review and SDK compilation.
+
+  apple-design-lint <repo>                       every finding, with why and how to fix it
+  apple-design-lint <repo> --json --rule gradient
+  apple-design-lint <repo> --init-baseline --reason "before the redesign"
+  apple-design-lint <repo> --accept <fingerprint> ... --reason "why this one stays"
+  apple-design-lint <repo> --ratchet             remove fixed baseline entries
+
+Only errors fail the run. Advice is reported for review. Inline exceptions require
+// design-lint:allow <rule> <why> on the same or previous line. Repository exceptions
+live in .design-lint.json; identity baselines live in .design-lint-baseline.json.
+No files are written unless --accept, --ratchet or --migrate-baseline is supplied.
+"""
+
+import argparse
+import bisect
+import fnmatch
+import functools
+import hashlib
+import json
+import os
+import plistlib
+import re
+import sys
+import textwrap
+from collections import Counter
+from datetime import date
+from pathlib import Path
+from xml.parsers.expat import ExpatError
+
+SKIP_DIRS = {
+    "build",
+    ".build",
+    "DerivedData",
+    "SourcePackages",
+    "node_modules",
+    ".git",
+    "Pods",
+    ".claude",  # agent worktrees (.claude/worktrees) are copies, not the app
+    ".worktrees",
+}
+TEST_HINT = re.compile(r"(Tests?|UITests|Previews?)(/|\.swift$)")
+
+RULES = [
+    (
+        "glass-in-content",
+        r"\.glassEffect\(|\.buttonStyle\(\.glass|GlassEffectContainer",
+        "Liquid Glass belongs to bars, sheets and floating controls, never to content. "
+        "Allow the files that draw chrome or player controls in .design-lint.json.",
+    ),
+    (
+        "gradient",
+        r"\b(LinearGradient|RadialGradient|AngularGradient|EllipticalGradient|MeshGradient)\(",
+        "No gradients that invent colour. A gradient used only as a mask that dissolves real artwork is fine: allow it with that reason.",
+    ),
+    (
+        "decorative-colour",
+        r"(Color|\.foregroundStyle\(|\.tint\(|\.fill\(|\.background\(|\.foregroundColor\()\s*\.?(indigo|purple|cyan|teal|mint|pink)\b",
+        "Colour means something: the app's accent for the primary action, green/orange/red for status with a symbol or word.",
+    ),
+    (
+        "fixed-font-size",
+        r"\.font\(\s*\.system\(\s*size:",
+        "Use text styles so Dynamic Type works. Symbols sized to a layout metric may be allowed with a reason.",
+    ),
+    (
+        "scaled-down-text",
+        r"\.minimumScaleFactor\(",
+        "Information must not shrink to fit; wrap or stack it.",
+    ),
+    (
+        "screen-or-idiom",
+        r"UIScreen\.main|userInterfaceIdiom|UIDevice\.current\.orientation|\.interfaceOrientation\b|UIApplication\.shared\.windows",
+        "Layout comes from size classes and local geometry. The iPhone Duo has two screens; main screen, idiom and orientation are wrong there.",
+    ),
+    (
+        "symmetric-safe-area",
+        r"safeAreaInsets\.(left|right|leading|trailing)\s*\*\s*2|safeAreaInsets\.(left|leading)\s*==\s*.*safeAreaInsets\.(right|trailing)",
+        "Safe areas are asymmetric on iPhone Duo. Handle each side on its own.",
+    ),
+    (
+        "fixed-wide-frame",
+        r"\.frame\(\s*(width|maxWidth|minWidth):\s*(3[5-9]\d|[4-9]\d\d|\d{4,})(\.\d+)?\s*[,)]",
+        "A hard width of 350 pt or more is usually a phone-width column. Use the canvas; cap only running text, and say so in an allow comment.",
+    ),
+    (
+        "toolbar-background",
+        r"\.toolbarBackground\(",
+        "Let the system draw bars; remove custom bar backgrounds.",
+    ),
+    (
+        "old-gear",
+        r"\"gearshape(\.fill)?\"",
+        "Apple's Settings uses the SF Symbol `gear`, not `gearshape`.",
+    ),
+    (
+        "three-dots",
+        r"\"[^\"\n]*[A-Za-z]\.\.\.\"",
+        "Use the ellipsis character … in interface text.",
+    ),
+    (
+        "content-shadow",
+        r"\.shadow\(",
+        "No shadows on content. Allow where the system look needs one (for example text over artwork).",
+    ),
+    (
+        "hairline-stroke",
+        r"\.(stroke|strokeBorder)\([^)]*lineWidth:\s*(0?\.\d+|1)\s*\)",
+        "No hairline strokes around content surfaces.",
+    ),
+    (
+        "icon-only-toolbar-item",
+        r"ToolbarItem(Group)?\([^)]*\)\s*\{\s*(Button(\([^)]*\))?\s*\{[^}]*\}\s*label:\s*\{\s*|Button\([^)]*\)\s*\{\s*)?Image\(systemName:",
+        "Toolbar items need a title and a symbol (a Label): the vertical bar on iPhone Duo and the overflow menu both use the title.",
+    ),
+    (
+        "tap-gesture-as-button",
+        r"\.onTapGesture\s*(\(count:\s*1\))?\s*\{",
+        "A tap gesture has no button trait, focus or hover. Use Button unless this is a gesture on media; allow with a reason.",
+    ),
+    (
+        "raw-codec-string",
+        r"Text\(\s*[A-Za-z_.]*\.(codec|container|videoCodec|audioCodec|decision|protocol)\b\s*\)",
+        "Words, not codes: map engine and API values to plain names before showing them.",
+    ),
+]
+# Existing ids and matching expressions remain stable for downstream consumers.
+FIXES = {
+    "glass-in-content": "Use system content surfaces; reserve .glassEffect for chrome.",
+    "gradient": "Use semantic Color backgrounds or an artwork mask.",
+    "decorative-colour": "Use .primary/.secondary and semantic status colours.",
+    "fixed-font-size": "Use Font text styles such as .body and .headline.",
+    "scaled-down-text": "Use wrapping, ViewThatFits or an adaptive Layout.",
+    "screen-or-idiom": "Use local geometry, size classes and reservedRegions.",
+    "symmetric-safe-area": "Use each edge of GeometryProxy.safeAreaInsets independently.",
+    "fixed-wide-frame": "Use containerRelativeFrame or an adaptive Layout.",
+    "toolbar-background": "Use the system NavigationStack/TabView bar background.",
+    "old-gear": 'Use Label("Settings", systemImage: "gear").',
+    "three-dots": "Use the ellipsis character (…).",
+    "content-shadow": "Use system content surfaces without .shadow.",
+    "hairline-stroke": "Use system grouped/list surfaces without a border.",
+    "icon-only-toolbar-item": "Use Label with a title and systemImage in ToolbarItem.",
+    "tap-gesture-as-button": "Use Button for actions.",
+    "raw-codec-string": "Map backend values to readable names before Text.",
+}
+RULES = [
+    dict(id=name, severity="error", pattern=pattern, why=why, fix=FIXES[name])
+    for name, pattern, why in RULES
+]
+
+
+def add_rule(name, severity, why, fix):
+    RULES.append(dict(id=name, severity=severity, why=why, fix=fix))
+
+
+add_rule(
+    "allow-without-reason",
+    "error",
+    "Exceptions must name a known rule and explain the decision.",
+    "Use // design-lint:allow <known-rule> <reason>.",
+)
+add_rule(
+    "light-font-weight",
+    "error",
+    "Light and heavy text weights fall outside Regular to Bold and hurt readability.",
+    "Use Font text styles with .regular, .medium, .semibold or .bold.",
+)
+add_rule(
+    "uppercase-label",
+    "error",
+    "Tracked uppercase labels obscure the native type hierarchy.",
+    "Use Text/Label in natural case with semantic Font styles.",
+)
+add_rule(
+    "decorative-hue",
+    "error",
+    "Content colour must convey meaning rather than decorate.",
+    "Use .primary/.secondary or semantic status colours with a Label.",
+)
+add_rule(
+    "material-on-content",
+    "error",
+    "Bordered material cards compete with system chrome.",
+    "Use system List/Section surfaces or a plain semantic Color background.",
+)
+add_rule(
+    "custom-nav-header",
+    "error",
+    "Custom title rows lose native navigation and fold avoidance.",
+    "Use NavigationStack, .navigationTitle and .toolbar items.",
+)
+add_rule(
+    "size-class-shell",
+    "error",
+    "Phones keep one TabView in every pose, including regular width.",
+    "Use one TabView; record an explicit exception for iPad-only sidebar behaviour.",
+)
+add_rule(
+    "custom-segmented-control",
+    "advice",
+    "Hand-built selection pills duplicate a native control.",
+    "Use Picker with .pickerStyle(.segmented).",
+)
+add_rule(
+    "custom-top-bar",
+    "advice",
+    "Hand-built screen bars lose native toolbar placement and adaptation.",
+    "Use NavigationStack with .toolbar and labelled ToolbarItem controls.",
+)
+add_rule(
+    "hand-drawn-progress",
+    "advice",
+    "Custom rings and bars lose native progress semantics.",
+    "Use Gauge or ProgressView with a system style.",
+)
+add_rule(
+    "duration-animation",
+    "advice",
+    "Interactive motion should follow and interrupt with state.",
+    "Use .smooth, .snappy or .bouncy springs.",
+)
+add_rule(
+    "geometry-reader",
+    "advice",
+    "Many geometry readers can be expressed by adaptive layout APIs.",
+    "Use containerRelativeFrame, onGeometryChange, Layout or ViewThatFits.",
+)
+add_rule(
+    "custom-blur",
+    "advice",
+    "Manual content blur duplicates system visual effects.",
+    "Use system materials for content or .glassEffect for chrome.",
+)
+add_rule(
+    "custom-drawer",
+    "advice",
+    "Hand-dragged drawers duplicate native sheet behaviour.",
+    "Use .sheet with .presentationDetents.",
+)
+add_rule(
+    "legacy-haptics",
+    "advice",
+    "Imperative UIKit generators duplicate SwiftUI feedback.",
+    "Use .sensoryFeedback tied to state.",
+)
+add_rule(
+    "fold-helper",
+    "advice",
+    "App-local fold geometry should converge on the shared kit when available.",
+    "Use the shared kit, reservedRegions or ArrangementView.",
+)
+add_rule(
+    "backend-prose-text",
+    "advice",
+    "Backend prose needs a deliberate Markdown or verbatim rendering choice.",
+    "Use AttributedString(markdown:) or Text(verbatim:) deliberately.",
+)
+
+# Apple API rules: 27.2 SDK, with syntax-only 27.3-beta checks noted below.
+add_rule(
+    "fm-generation-error",
+    "error",
+    "With Xcode 27, GenerationError is deprecated and its catch never fires; the framework throws LanguageModelError, SystemLanguageModel.Error and LanguageModelSession.Error.",
+    "Catch LanguageModelError (.contextSizeExceeded, .refusal, .guardrailViolation, .rateLimited, .timeout); keep GenerationError only in the pre-27 fallback of an #available(iOS 27...) branch.",
+)
+add_rule(
+    "fm-sampling-option",
+    "error",
+    "GenerationOptions sampling is deprecated and renamed samplingMode.",
+    "Use GenerationOptions(samplingMode: .greedy) or samplingMode:.",
+)
+add_rule(
+    "fm-adapter",
+    "error",
+    "Adapters are deprecated in 26.4 and obsoleted in 27.0.",
+    "Use prompt/instructions, a DynamicProfile, or a LanguageModel provider.",
+)
+add_rule(
+    "fm-no-availability",
+    "error",
+    "The AI surface must handle deviceNotEligible, appleIntelligenceNotEnabled, modelNotReady and @unknown default.",
+    "Switch on SystemLanguageModel.default.availability (and the PCC model availability) with a non-AI fallback.",
+)
+add_rule(
+    "fm-fixed-context",
+    "advice",
+    "Context size differs by model: on-device variants and PCC (32K).",
+    "Use model.contextSize and tokenCount(for:).",
+)
+add_rule(
+    "fm-session-in-view",
+    "advice",
+    "Prompt orchestration in views cannot be shared with intents, tests or evaluations.",
+    "Move orchestration to a typed service/use case the view calls.",
+)
+add_rule(
+    "fm-pcc-entitlement",
+    "error",
+    "PCC availability still reports .available without the managed entitlement and requests fail at runtime.",
+    "Request the managed entitlement and add com.apple.developer.private-cloud-compute to the target entitlements.",
+)
+add_rule(
+    "fm-required-tools",
+    "advice",
+    "With .required and no exit the model keeps calling tools.",
+    "Switch to .allowed after the first call through a DynamicProfile (.toolCallingMode(count < 1 ? .required : .allowed)) or throw from call(arguments:).",
+)
+add_rule(
+    "fm-permissive-guided",
+    "advice",
+    "Permissive guardrails apply to String output only; guided generation keeps default guardrails.",
+    "Use String output for the permissive path.",
+)
+add_rule(
+    "fm-no-evals",
+    "advice",
+    "Model output changes with OS and model updates; prompts need a regression suite using Evaluations and Swift Testing @Test(.evaluates(...)).",
+    "Add an Evaluation with a golden set and code evaluators.",
+)
+add_rule(
+    "surfaces-unplanned",
+    "error",
+    "The app ships a system surface its DESIGN_LANGUAGE.md System surfaces table doesn't adopt; "
+    "a widget or intent should be a decision, not an accident.",
+    "Record the surface as Adopt with what it does for people, or remove it.",
+)
+add_rule(
+    "surfaces-plan",
+    "advice",
+    "System surfaces aren't planned: no System surfaces table in DESIGN_LANGUAGE.md, or a "
+    "surface recorded as Adopt has no code yet.",
+    "Add or update the System surfaces table (docs/design-lint.md shows one).",
+)
+add_rule(
+    "intents-open-app-when-run",
+    "error",
+    "openAppWhenRun is deprecated in 26.0 and errors when the intent runs in an extension.",
+    "Use static let supportedModes: IntentModes = .foreground (or .background, .foreground(.dynamic)).",
+)
+add_rule(
+    "intents-foreground-continuable",
+    "error",
+    "ForegroundContinuableIntent is deprecated in 26.0.",
+    "Include .foreground(.dynamic) in supportedModes and use continueInForeground.",
+)
+add_rule(
+    "intents-assistant-macro",
+    "error",
+    "AssistantIntent, AssistantEntity and AssistantEnum macros are deprecated.",
+    "Use @AppIntent(schema:), @AppEntity(schema:), @AppEnum(schema:).",
+)
+add_rule(
+    "intents-tool-on-siri-schema",
+    "error",
+    "Siri schema intents are already Siri tools; adding .tool is a build error (27.3).",
+    "Drop .tool; only Shortcuts-only schemas such as .journal, .books, .files take .tool.",
+)
+add_rule(
+    "intents-internal-indexed",
+    "error",
+    "Indexing exposes the property in Spotlight despite internal visibility (27.3).",
+    "Drop the indexing key or the internal visibility.",
+)
+add_rule(
+    "intents-snippet-async",
+    "error",
+    "Card snippets are pre-rendered into a static archive; async loads never show (27.3).",
+    "Prepare text and images synchronously before returning the snippet.",
+)
+add_rule(
+    "intents-tool-parameter-description",
+    "advice",
+    "Siri reads tool parameter titles and descriptions as the prompt (27.3).",
+    "Add a parameter description stating format, range or units.",
+)
+add_rule(
+    "intents-swiftdata-entity",
+    "error",
+    "@Model classes are not Sendable; AppEntity types must be.",
+    "Use a struct entity mirroring the model, resolved by a query.",
+)
+add_rule(
+    "intents-query-in-intent",
+    "error",
+    "@Query only works inside SwiftUI views; in an intent it is silently empty.",
+    "Fetch through a ModelContainer/ModelContext obtained via @Dependency.",
+)
+add_rule(
+    "evals-deprecated-siri-metric",
+    "error",
+    "The old Siri evaluation metric names are deprecated (27.3).",
+    "Use the *AllPass / *PercentagePass metric names.",
+)
+add_rule(
+    "evals-siri-unit-target",
+    "error",
+    "Siri evaluations run only in a UI Testing target on a physical device (27.3).",
+    "Move the evaluation to a UITests/UITest directory in the UI test target.",
+)
+add_rule(
+    "evals-unchecked-errors",
+    "advice",
+    "A sample that fails to run has no metrics and does not lower the mean.",
+    "Also assert result.errors.inferenceFailureCount == 0 and evaluatorFailureCount == 0.",
+)
+add_rule(
+    "evals-siri-parallel",
+    "advice",
+    "A device runs one Siri evaluation scenario at a time.",
+    "Put every evaluation in one @Suite(.serialized).",
+)
+add_rule(
+    "app-skill-format",
+    "error",
+    "An invalid app skills bundle ships no skills, silently (27.3).",
+    "Follow Apple's app skills format: a SKILL.md with name and description in its front matter.",
+)
+add_rule(
+    "app-skill-type-names",
+    "advice",
+    "Apple says to refer to tools by what they do, not by Swift type name (27.3).",
+    'Describe the tool in words, for example "the get weather tool".',
+)
+add_rule(
+    "unknown-symbol",
+    "error",
+    "This SF Symbol name does not exist, so the icon draws as nothing.",
+    "Pick a real name from the SF Symbols app or the system list (CoreGlyphs name_availability.plist).",
+)
+add_rule(
+    "symbol-renamed",
+    "advice",
+    "This SF Symbol has a newer name in the system alias list.",
+    "Use the new SF Symbol name reported in the message.",
+)
+add_rule(
+    "symbol-resized",
+    "advice",
+    "Symbols size with text; stretching them can make icons out of proportion.",
+    "Use .font with a text style, .imageScale(.small/.medium/.large) and .fontWeight; "
+    "use @ScaledMetric for adjacent custom metrics.",
+)
+add_rule(
+    "image-only-button-label",
+    "advice",
+    "An image-only button needs a meaningful accessible action label.",
+    'Use Button("Add", systemImage: "plus") with .labelStyle(.iconOnly).',
+)
+add_rule(
+    "hand-built-close",
+    "advice",
+    "Toolbar close, cancel and confirm actions have native button roles on iOS 26.",
+    "Use Button(role: .close), Button(role: .cancel) or Button(role: .confirm) (iOS 26).",
+)
+add_rule(
+    "framed-button",
+    "advice",
+    "Fixed frames on styled buttons bypass the system's control proportions.",
+    "Use .controlSize(...) and .buttonSizing(.flexible).",
+)
+# Adapted from dickwu/apple-design-skill references/code-audit.md (MIT).
+add_rule(
+    "design-requires-compatibility",
+    "error",
+    "UIDesignRequiresCompatibility opts the app out of the current design. "
+    "The system ignores it in apps built with the iOS 27 SDK.",
+    "Remove UIDesignRequiresCompatibility and adopt Liquid Glass.",
+)
+add_rule(
+    "toolbar-manual-spacer",
+    "advice",
+    "Manual spacers can interfere with toolbar layout when iPhone Duo moves the bar to the side.",
+    "Group items with ToolbarItemGroup and separate groups with ToolbarSpacer (iOS 26).",
+)
+add_rule(
+    "toolbar-no-visibility-priority",
+    "advice",
+    "Mark which toolbar items should overflow first so frequent actions stay visible on narrow and side bars.",
+    "Set .visibilityPriority(_:) on toolbar content (iOS 27).",
+)
+BY_ID = {rule["id"]: rule for rule in RULES}
+RULE_NAMES = list(BY_ID)
+INVALID_ALLOW = "allow-without-reason"
+# Advice a file answers with a "// native-check: tried <API>; <what it can't do>" line.
+# Only advice: a reason never silences an error. The reason must be about the same thing:
+# a note on gauge rings doesn't answer fold advice.
+NATIVE_CHECK_TOPICS = {
+    "fold-helper": r"arrangement|reservedregion|fold|hinge|split|division|book|tabletop|laptop",
+    "hand-drawn-progress": r"progress|gauge|ring|meter",
+    "custom-blur": r"blur|material|glass",
+    "custom-drawer": r"drawer|sheet|inspector|panel",
+    "legacy-haptics": r"haptic|sensoryfeedback|feedback",
+}
+
+
+SYMBOL_LIST = Path("/System/Library/CoreServices/CoreGlyphs.bundle/Contents/Resources")
+SYMBOL_ARGUMENT = re.compile(r"\bsystem(?:Name|Image)\s*:")
+SYMBOL_LITERAL = re.compile(r'"([a-z0-9]+(?:\.[a-z0-9]+)*)"')
+MATERIAL = r"\.(?:ultraThin|thin|regular|thick|ultraThick)Material\b"
+
+
+@functools.cache
+def symbol_names():
+    """Every SF Symbol name this Mac knows; empty when the list can't be read."""
+    try:
+        with open(SYMBOL_LIST / "name_availability.plist", "rb") as handle:
+            symbols = plistlib.load(handle)["symbols"]
+            if (
+                not isinstance(symbols, (dict, list))
+                or not symbols
+                or any(not isinstance(x, str) or not x for x in symbols)
+            ):
+                raise ValueError("Empty or malformed SF Symbol catalog")
+            return frozenset(symbols)
+    except (OSError, KeyError, ValueError, plistlib.InvalidFileException) as exc:
+        raise ValueError(f"SF Symbol validation unavailable: {exc}") from exc
+
+
+@functools.cache
+def symbol_aliases():
+    """Old-to-new SF Symbol names; optional on hosts without readable CoreGlyphs."""
+    try:
+        with open(SYMBOL_LIST / "name_aliases.strings", "rb") as handle:
+            aliases = plistlib.load(handle)
+        return aliases if isinstance(aliases, dict) else {}
+    except (OSError, ValueError, plistlib.InvalidFileException):  # fmt: skip
+        return {}
+
+
+def literal_symbols(source):
+    """(line number, name) for literal SF Symbol arguments.
+
+    Reads each `systemName:`/`systemImage:` argument up to its closing comma or
+    parenthesis, so both branches of a ternary are checked.
+    """
+    clean, code, _ = lexical_views(source)
+    for number, (line, masked) in enumerate(zip(clean.splitlines(), code.splitlines()), 1):
+        for match in SYMBOL_ARGUMENT.finditer(line):
+            if not masked[match.start() : match.end()].strip():
+                continue
+            depth, end = 0, match.end()
+            while end < len(line):
+                if line[end] == "(":
+                    depth += 1
+                elif line[end] == ")":
+                    if not depth:
+                        break
+                    depth -= 1
+                elif line[end] == "," and not depth:
+                    break
+                end += 1
+            argument = line[match.end() : end]
+            # A literal compared against (== "x") is data, not a symbol name.
+            argument = re.sub(r'[=!]=\s*"[^"]*"', "", argument)
+            for name in SYMBOL_LITERAL.findall(argument):
+                yield number, name
+
+
+def unknown_symbols(source):
+    known = symbol_names()
+    if known:
+        for number, name in literal_symbols(source):
+            if name not in known:
+                yield number, name
+
+
+def resolve(target, path=None):
+    """(name to report, folder). A caller with its own app registry can replace this."""
+    folder = Path(path or target).expanduser().resolve()
+    return str(target), folder
+
+
+def swift_files(repo, include_tests=False):
+    for path in sorted(repo.rglob("*.swift")):
+        relative = path.relative_to(repo).as_posix()
+        if SKIP_DIRS & set(Path(relative).parts) or (
+            not include_tests and TEST_HINT.search(relative)
+        ):
+            continue
+        yield path, relative
+
+
+def read_json(path):
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"{path}: {exc}") from exc
+
+
+def exceptions(repo):
+    path = repo / ".design-lint.json"
+    if not path.exists():
+        return {}
+    config = read_json(path)
+    if not isinstance(config, dict):
+        raise ValueError(f"{path}: expected an object")
+    result = {}
+    if "allow" in config:
+        print(
+            f"{path}: deprecated 'allow' list; use structured 'exceptions' with reason and decided",
+            file=sys.stderr,
+        )
+        if not isinstance(config["allow"], dict):
+            raise ValueError(f"{path}: allow must be an object")
+        for rule, globs in config["allow"].items():
+            if (
+                rule not in BY_ID
+                or not isinstance(globs, list)
+                or not all(isinstance(g, str) for g in globs)
+            ):
+                raise ValueError(f"{path}: invalid allow entry {rule!r}")
+            result[rule] = list(globs)
+    rows = config.get("exceptions", [])
+    if not isinstance(rows, list):
+        raise ValueError(f"{path}: exceptions must be a list")
+    for index, entry in enumerate(rows):
+        label = f"{path}: exceptions[{index}]"
+        if not isinstance(entry, dict):
+            raise ValueError(f"{label}: expected an object")
+        rule = entry.get("rule")
+        label += f" ({rule})"
+        if rule not in BY_ID:
+            raise ValueError(f"{label}: unknown rule")
+        if not isinstance(entry.get("reason"), str) or not entry["reason"].strip():
+            raise ValueError(f"{label}: missing reason")
+        try:
+            decided = entry["decided"]
+            if not isinstance(decided, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", decided):
+                raise ValueError
+            date.fromisoformat(decided)
+        except (KeyError, ValueError):  # fmt: skip
+            raise ValueError(f"{label}: missing or invalid decided (YYYY-MM-DD)") from None
+        if not isinstance(entry.get("source"), str) or not entry["source"].strip():
+            raise ValueError(f"{label}: missing source (doc#anchor)")
+        globs = entry.get("files")
+        if (
+            not isinstance(globs, list)
+            or not globs
+            or not all(isinstance(g, str) and g for g in globs)
+        ):
+            raise ValueError(f"{label}: files must be a nonempty list of globs")
+        result.setdefault(rule, []).extend(globs)
+    return result
+
+
+def lexical_views(source):
+    """Keep offsets/newlines while masking comments and Swift strings.
+
+    Matching delimiters in code (not a comment or string) lets compound heuristics
+    stay inside one modifier chain rather than borrowing from neighbouring views.
+    """
+    clean, code = list(source), list(source)
+    comments = []
+    i = 0
+
+    def blank(view, start, end):
+        for n in range(start, end):
+            if view[n] != "\n":
+                view[n] = " "
+
+    while i < len(source):
+        start = i
+        if source.startswith("//", i):
+            i = source.find("\n", i)
+            if i < 0:
+                i = len(source)
+            comments.append((start, source[start:i]))
+            blank(clean, start, i)
+            blank(code, start, i)
+        elif source.startswith("/*", i):
+            depth = 1
+            i += 2
+            while i < len(source) and depth:
+                if source.startswith("/*", i):
+                    depth += 1
+                    i += 2
+                elif source.startswith("*/", i):
+                    depth -= 1
+                    i += 2
+                else:
+                    i += 1
+            blank(clean, start, i)
+            blank(code, start, i)
+        elif source[i] == '"' or (source[i] == "#" and re.match(r'#+"', source[i:])):
+            hashes = len(source[i:]) - len(source[i:].lstrip("#")) if source[i] == "#" else 0
+            quote = i + hashes
+            delimiter = '"""' if source.startswith('"""', quote) else '"'
+            terminator = delimiter + "#" * hashes
+            i = quote + len(delimiter)
+            while i < len(source):
+                if source.startswith("\\" + "#" * hashes, i):
+                    i += 1 + hashes + 1
+                elif source.startswith(terminator, i):
+                    i += len(terminator)
+                    break
+                else:
+                    i += 1
+            blank(code, start, min(i, len(source)))
+        else:
+            i += 1
+    return "".join(clean), "".join(code), comments
+
+
+def delimiter_pairs(code):
+    pairs, stack = {}, []
+    for i, char in enumerate(code):
+        if char in "({[":
+            stack.append((char, i))
+        elif char in ")}]" and stack and stack[-1][0] == {")": "(", "}": "{", "]": "["}[char]:
+            _, start = stack.pop()
+            pairs[start] = i
+    return pairs
+
+
+def chains(code, pairs):
+    """Yield call expressions and their immediate postfix modifiers, not children."""
+
+    def space(pos):
+        while pos < len(code) and code[pos].isspace():
+            pos += 1
+        return pos
+
+    for match in re.finditer(r"(?<![\w.])([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\s*(?=[({])", code):
+        begin = match.end()
+        if begin not in pairs:
+            continue
+        pos = pairs[begin] + 1
+        if code[begin] == "(":
+            brace = space(pos)
+            if brace < len(code) and code[brace] == "{" and brace in pairs:
+                pos = pairs[brace] + 1
+        base_end = pos
+        modifiers = []
+        # A property can begin a chain too: content.background(...), not only
+        # constructors such as VStack { ... }. Keep Font factories as bases.
+        parts = match[1].split(".")
+        if (
+            len(parts) > 1
+            and parts[0] not in {"Font", "Color", "Material"}
+            and parts[-1][0].islower()
+        ):
+            modifiers.append((parts[-1], match.start() + match[1].rfind("."), begin, pos))
+        while True:
+            next_pos = space(pos)
+            # Multiple trailing closures, e.g. Button { ... } label: { ... }.
+            trailing = re.match(r"[A-Za-z_]\w*\s*:\s*(?=\{)", code[next_pos:])
+            if trailing and next_pos + trailing.end() in pairs:
+                pos = pairs[next_pos + trailing.end()] + 1
+                base_end = pos
+                continue
+            modifier = re.match(r"\.([A-Za-z_]\w*)\s*(?=[({])", code[next_pos:])
+            if not modifier:
+                break
+            opening = next_pos + modifier.end()
+            if opening not in pairs:
+                break
+            end = pairs[opening] + 1
+            brace = space(end)
+            if code[opening] == "(" and brace < len(code) and code[brace] == "{" and brace in pairs:
+                end = pairs[brace] + 1
+            modifiers.append((modifier[1], next_pos, opening, end))
+            pos = end
+        yield match[1], match.start(), base_end, pos, modifiers
+
+
+def component_hits(code, pairs, expressions):
+    """Join only local, explicitly connected View components.
+
+    A shared file is not enough evidence: require selection forwarding and an
+    assignment to the same option, or a named bar actually leading screen content.
+    """
+    structs = []
+    for match in re.finditer(r"\bstruct\s+(\w+)[^{]*\{", code):
+        opening = match.end() - 1
+        if opening in pairs and re.search(r":\s*(?:[^{}]*,\s*)?View\b", match[0]):
+            structs.append((match[1], match.start(), opening, pairs[opening]))
+    by_type = {s[0]: s for s in structs}
+    properties = []
+    for match in re.finditer(r"\bvar\s+(\w+)\s*:\s*some\s+View\s*\{", code):
+        opening = match.end() - 1
+        if opening in pairs:
+            properties.append((match[1], match.start(), opening, pairs[opening]))
+
+    def owner(pos):
+        enclosing = [s for s in structs if s[2] < pos < s[3]]
+        return min(enclosing, key=lambda s: s[3] - s[2]) if enclosing else None
+
+    rounded = r"\b(?:Capsule|RoundedRectangle)\s*\(|\.(?:capsule|rect)\s*\("
+
+    def highlight(type_name, flag, visited=()):
+        component = by_type.get(type_name)
+        if not component or type_name in visited or len(visited) >= 3:
+            return False
+        text = code[component[2] + 1 : component[3]]
+        condition = rf"\bif\s+{re.escape(flag)}\b|\b{re.escape(flag)}\s*\?"
+        if re.search(condition, text) and re.search(rounded, text):
+            return True
+        # A selected background may itself be a local View (Steps' ModeButton).
+        for _, start, _, _, modifiers in expressions:
+            if not component[2] < start < component[3]:
+                continue
+            for mod, _, opening, end in modifiers:
+                if mod != "background":
+                    continue
+                background = code[opening:end]
+                for call in re.finditer(
+                    rf"\b(\w+)\s*\(\s*(\w+)\s*:\s*{re.escape(flag)}\b", background
+                ):
+                    if highlight(call[1], call[2], (*visited, type_name)):
+                        return True
+        return False
+
+    for name, start, base_end, _, _ in expressions:
+        if name != "ForEach":
+            continue
+        opening = code.find("(", start, base_end)
+        closing = pairs.get(opening)
+        if closing is None or ".allCases" not in code[opening:closing]:
+            continue
+        closure = re.match(r"\s*\{\s*(\w+)\s+in\b", code[closing + 1 : base_end])
+        if not closure:
+            continue
+        option = closure[1]
+        text = code[closing + 1 : base_end]
+        # Require the rounded, bordered picker container, not a list of selectable rows.
+        containers = [e for e in expressions if e[0] == "HStack" and e[1] < start < e[2]]
+        if not containers:
+            continue
+        container = min(containers, key=lambda e: e[2] - e[1])
+        backgrounds = [code[m[2] : m[3]] for m in container[4] if m[0] == "background"]
+        borders = [code[m[2] : m[3]] for m in container[4] if m[0] == "overlay"]
+        if not any(re.search(rounded, b) for b in backgrounds) or not any(
+            re.search(r"\.stroke(?:Border)?\s*\(", b) for b in borders
+        ):
+            continue
+        for call in re.finditer(r"\b(\w+)\s*\(", text):
+            component = by_type.get(call[1])
+            if not component:
+                continue
+            args_open = closing + 1 + call.end() - 1
+            args_close = pairs.get(args_open)
+            if args_close is None:
+                continue
+            args = code[args_open : args_close + 1]
+            selected = re.search(
+                rf"\b(isSelected|selected)\s*:\s*((?:self\.)?\w+)\s*==\s*{re.escape(option)}\b",
+                args,
+            )
+            if not selected:
+                continue
+            assignment = rf"(?<![\w.]){re.escape(selected[2])}\s*=\s*{re.escape(option)}\b"
+            component_code = code[component[2] + 1 : component[3]]
+            if (
+                re.search(assignment, text)
+                and re.search(r"\bButton\s*[({]", component_code)
+                and highlight(call[1], selected[1])
+            ):
+                yield "custom-segmented-control", start
+                break
+
+    bar_name = re.compile(r"(?:topBar|header|navBar|titleBar)(?:View|Row)?$", re.IGNORECASE)
+    bars = []
+    for declaration in [*properties, *structs]:
+        name, start, opening, end = declaration
+        if not bar_name.search(name):
+            continue
+        body = declaration
+        if declaration in structs:
+            bodies = [p for p in properties if p[0] == "body" and owner(p[1]) == declaration]
+            if not bodies:
+                continue
+            body = bodies[0]
+        content_start = (
+            re.match(r"\s*(?:return\s+)?", code[body[2] + 1 : body[3]]).end() + body[2] + 1
+        )
+        stacks = [e for e in expressions if e[0] == "HStack" and e[1] == content_start]
+        if not stacks:
+            continue
+        stack = stacks[0]
+        stack_open = code.find("{", stack[1], stack[2])
+
+        def sibling(pos):
+            # Count independently present items, not both branches of an if/else
+            # or an action nested in another item's label/menu.
+            return stack_open < pos < stack[2] and not any(
+                code[opening] == "{" and stack_open < opening < pos < closing
+                for opening, closing in pairs.items()
+            )
+
+        controls = [
+            e for e in expressions if e[0] in {"Button", "ShareLink", "Menu"} and sibling(e[1])
+        ]
+        spacers = [e for e in expressions if e[0] == "Spacer" and sibling(e[1])]
+        if len(controls) >= 2 and spacers:
+            bars.append((declaration, declaration in structs))
+
+    layout_wrappers = {
+        "GeometryReader",
+        "ZStack",
+        "Group",
+        "NavigationStack",
+        "NavigationSplitView",
+        "ScrollView",
+    }
+    for declaration, is_type in bars:
+        name, start, _, _ = declaration
+        for body in properties:
+            if body[0] != "body" or (not is_type and owner(body[1]) != owner(start)):
+                continue
+            for stack in expressions:
+                if stack[0] != "VStack" or not body[2] < stack[1] < body[3]:
+                    continue
+                # No section/list/card descendants, or a toolbar using the helper.
+                ancestors = [e for e in expressions if body[2] < e[1] < stack[1] < e[2]]
+                if any(e[0] not in layout_wrappers for e in ancestors):
+                    continue
+                opening = code.find("{", stack[1], stack[2])
+                child = code[opening + 1 : stack[2]]
+                use = rf"\s*(?:return\s+)?{re.escape(name)}\b" + (
+                    r"\s*\(" if is_type else r"(?!\s*\()"
+                )
+                if re.match(use, child):
+                    yield "custom-top-bar", start
+                    break
+            else:
+                continue
+            break
+
+
+def framework_import(code, framework):
+    return re.search(
+        rf"\bimport\s+(?:(?:class|struct|enum|protocol|func|var|let|typealias)\s+)?{framework}\b",
+        code,
+    )
+
+
+def argument_lists(code, pairs, pattern):
+    """Keep compound checks in one balanced call or attribute argument list."""
+    for match in re.finditer(pattern, code):
+        opening = match.end() - 1
+        if opening in pairs:
+            yield match.start(), code[opening + 1 : pairs[opening]]
+
+
+def call_arguments(code, pairs, opening):
+    """Yield (label, value start, value end) for top-level call arguments."""
+    if code[opening] != "(" or opening not in pairs:
+        return
+    stop = pairs[opening]
+    start = pos = opening + 1
+    while pos <= stop:
+        if pos == stop or code[pos] == ",":
+            label = re.match(r"\s*(\w+)\s*:", code[start:pos])
+            yield label[1] if label else None, start + label.end() if label else start, pos
+            start = pos + 1
+        elif pos in pairs:
+            pos = pairs[pos]
+        pos += 1
+
+
+def button_label(code, pairs, opening, base_end, args):
+    """Return only a Button's label closure, never its action closure."""
+    for label, start, stop in args:
+        if label == "label":
+            brace = re.match(r"\s*\{", code[start:stop])
+            if brace:
+                pos = start + brace.end() - 1
+                if pos in pairs and not code[pairs[pos] + 1 : stop].strip():
+                    return pos, pairs[pos]
+    pos = pairs[opening] + 1 if code[opening] == "(" else opening
+    while pos < base_end:
+        closure = re.match(r"\s*(?:(\w+)\s*:\s*)?\{", code[pos:base_end])
+        if not closure:
+            break
+        brace = pos + closure.end() - 1
+        if brace not in pairs:
+            break
+        if closure[1] == "label" or (
+            closure[1] is None and any(arg[0] == "action" for arg in args)
+        ):
+            return brace, pairs[brace]
+        pos = pairs[brace] + 1
+    return None
+
+
+def symbol_design_hits(clean, code):
+    """Conservative symbol/button advice scoped to balanced view chains."""
+    pairs = delimiter_pairs(code)
+    expressions = list(chains(code, pairs))
+    decorative = []
+    toolbars = [
+        (start, base_end)
+        for name, start, base_end, _, _ in expressions
+        if name.rsplit(".", 1)[-1] in {"ToolbarItem", "ToolbarItemGroup"}
+    ]
+    for match in re.finditer(r"\.(overlay|background|toolbar)\s*(?=[({])", code):
+        opening = match.end()
+        if opening in pairs:
+            stop = pairs[opening] + 1
+            brace = re.match(r"\s*\{", code[stop:]) if code[opening] == "(" else None
+            if brace and stop + brace.end() - 1 in pairs:
+                stop = pairs[stop + brace.end() - 1] + 1
+            (toolbars if match[1] == "toolbar" else decorative).append((opening, stop))
+
+    for name, start, base_end, _, modifiers in expressions:
+        kind = name.rsplit(".", 1)[-1]
+        opening = start + len(name)
+        while code[opening].isspace():
+            opening += 1
+        args = list(call_arguments(code, pairs, opening))
+        by_name = {m[0]: m for m in modifiers}
+        if kind == "Image" and any(arg[0] == "systemName" for arg in args):
+            if not any(a < start < b for a, b in decorative):
+                # Frames alone often just align an icon column or size a badge; stretching is
+                # the clear fault.
+                for mod, pos, _, _ in modifiers:
+                    if mod == "resizable":
+                        yield "symbol-resized", pos
+                        break
+        if kind != "Button":
+            continue
+        label = button_label(code, pairs, opening, base_end, args)
+        label_images = []
+        if label:
+            label_images = [
+                expr
+                for expr in expressions
+                if expr[0].rsplit(".", 1)[-1] == "Image" and label[0] < expr[1] < label[1]
+            ]
+        if len(label_images) == 1 and "accessibilityLabel" not in by_name:
+            image_name, image_start, _, image_end, image_modifiers = label_images[0]
+            image_opening = image_start + len(image_name)
+            while code[image_opening].isspace():
+                image_opening += 1
+            if (
+                not code[label[0] + 1 : image_start].strip()
+                and not code[image_end : label[1]].strip()
+                and any(
+                    arg[0] == "systemName" for arg in call_arguments(code, pairs, image_opening)
+                )
+                and not any(m[0] == "accessibilityLabel" for m in image_modifiers)
+            ):
+                yield "image-only-button-label", start
+
+        if not any(arg[0] == "role" for arg in args) and any(a < start < b for a, b in toolbars):
+            # Read symbols from the initializer or label only, never from the action.
+            symbol_args = [(a, b) for key, a, b in args if key == "systemImage"]
+            if label:
+                for child_name, child_start, _, _, _ in expressions:
+                    if (
+                        child_name.rsplit(".", 1)[-1] in {"Image", "Label"}
+                        and label[0] < child_start < label[1]
+                    ):
+                        child_open = child_start + len(child_name)
+                        while code[child_open].isspace():
+                            child_open += 1
+                        symbol_args.extend(
+                            (a, b)
+                            for key, a, b in call_arguments(code, pairs, child_open)
+                            if key in {"systemName", "systemImage"}
+                        )
+            if any(
+                clean[a:b].strip()
+                in {'"xmark"', '"xmark.circle"', '"xmark.circle.fill"', '"checkmark"'}
+                for a, b in symbol_args
+            ):
+                yield "hand-built-close", start
+
+        style = by_name.get("buttonStyle")
+        if style and re.fullmatch(
+            r"\s*\.(?:bordered|borderedProminent|glass|glassProminent)\s*(?:\(\s*\))?\s*",
+            code[style[2] + 1 : pairs[style[2]]],
+        ):
+            for mod, pos, begin, _ in modifiers:
+                if mod != "frame":
+                    continue
+                metrics = {
+                    key: code[a:b].strip() for key, a, b in call_arguments(code, pairs, begin)
+                }
+                if (
+                    "height" in metrics
+                    and metrics.keys() <= {"width", "height", "alignment"}
+                    and all(
+                        re.fullmatch(r"\d[\d_]*(?:\.\d[\d_]*)?", value)
+                        for key, value in metrics.items()
+                        if key in {"width", "height"}
+                    )
+                ):
+                    yield "framed-button", pos
+                    break
+
+
+def type_declarations(code, pairs):
+    for match in re.finditer(r"\b(struct|class|enum|actor)\s+\w+[^{}]*\{", code):
+        opening = match.end() - 1
+        if opening in pairs:
+            yield match, opening, pairs[opening]
+
+
+def conforms(header, protocol):
+    return re.search(rf"[:,]\s*(?:\w+\.)?{protocol}\b", header)
+
+
+def api_hits(code, relative, pairs=None):
+    pairs = delimiter_pairs(code) if pairs is None else pairs
+
+    def matches(rule, pattern):
+        for match in re.finditer(pattern, code):
+            yield rule, match.start()
+
+    if framework_import(code, "FoundationModels"):
+        # Only a real pre-27 fallback branch may retain the legacy catch.
+        legacy = set()
+        for match in re.finditer(
+            r"if\s+#available\s*\([^)]*\b(?:iOS|macOS|tvOS|watchOS)\s+27(?:\.\d+)?[^)]*\)\s*\{",
+            code,
+        ):
+            opening = match.end() - 1
+            closing = pairs.get(opening)
+            if closing is None:
+                continue
+            fallback = re.match(r"\s*else\s*\{", code[closing + 1 :])
+            if fallback:
+                lo = closing + 1 + fallback.end() - 1
+                hi = pairs.get(lo, lo)
+                legacy.update(range(lo, hi + 1))
+        for match in re.finditer(r"\b(?:GenerationError|exceededContextWindowSize)\b", code):
+            if match.start() not in legacy:
+                yield "fm-generation-error", match.start()
+        yield from matches("fm-sampling-option", r"\.sampling\s*=(?!=)")
+        for pos, args in argument_lists(code, pairs, r"\bGenerationOptions\s*\("):
+            if re.search(r"\bsampling\s*:", args):
+                yield "fm-sampling-option", pos
+        yield from matches("fm-adapter", r"\bSystemLanguageModel\s*\.\s*Adapter\b|\badapter\s*:")
+        yield from matches("fm-fixed-context", r"(?<![\w.])(?:4096|4_096)(?![\w.])")
+        if any(conforms(m[0], "View") for m, _, _ in type_declarations(code, pairs)):
+            yield from matches("fm-session-in-view", r"\bLanguageModelSession\s*\(")
+        for match in re.finditer(
+            r"\btoolCallingMode\s*:\s*\.required\b|\.toolCallingMode\s*\(\s*\.required\b", code
+        ):
+            # Accept only an immediate mode switch on the same chain/profile.
+            tail = code[match.end() :]
+            next_line = tail.split("\n", 2)[1] if "\n" in tail else ""
+            previous = code[code.rfind("\n", 0, match.start()) + 1 : match.start()]
+            bound = re.search(r"\b(?:let|var)\s+(\w+)\s*=", previous)
+            named = bound or re.search(r"(\w+)\s*$", previous)
+            receiver = rf"(?:{re.escape(named[1])})?" if named else ""
+            switch = rf"^\s*{receiver}\.toolCallingMode\s*\(\s*\.(?:allowed|disallowed)\s*\)"
+            if not re.search(switch, next_line):
+                yield "fm-required-tools", match.start()
+        if re.search(r"\bpermissiveContentTransformations\b", code) and re.search(
+            r"\bgenerating\s*:", code
+        ):
+            yield from matches("fm-permissive-guided", r"\bpermissiveContentTransformations\b")
+
+    if framework_import(code, "AppIntents"):
+        yield from matches("intents-open-app-when-run", r"\bopenAppWhenRun\b")
+        yield from matches("intents-foreground-continuable", r"\bForegroundContinuableIntent\b")
+        yield from matches("intents-assistant-macro", r"@Assistant(?:Intent|Entity|Enum)\s*\(")
+        tool_intent = False
+        # 27.3-beta syntax checks; no beta SDK is needed to inspect source.
+        for pos, args in argument_lists(code, pairs, r"@AppIntent\s*\("):
+            if re.search(r"\.tool\b", args):
+                tool_intent = True
+                if re.search(
+                    r"\bschema\s*:\s*\.(?:audio|calendar|camera|clock|mail|maps|messages|notes|phone|photos|reminders|system|video)\s*\.",
+                    args,
+                ):
+                    yield "intents-tool-on-siri-schema", pos
+        for pos, args in argument_lists(
+            code, pairs, r"@(?:Property|ComputedProperty|DeferredProperty)\s*\("
+        ):
+            if re.search(r"\bvisibility\s*:\s*\.internal\b", args) and re.search(
+                r"\b(?:indexingKey|customIndexingKey)\s*:", args
+            ):
+                yield "intents-internal-indexed", pos
+        if re.search(r"\bCardSnippet\b", code):
+            yield from matches("intents-snippet-async", r"\bAsyncImage\b|\.task\s*[({]")
+        if tool_intent:
+            for pos, args in argument_lists(code, pairs, r"@Parameter\s*\("):
+                if not re.search(r"\bdescription\s*:", args):
+                    yield "intents-tool-parameter-description", pos
+        for match, opening, closing in type_declarations(code, pairs):
+            if match[1] == "class" and conforms(match[0], "AppEntity"):
+                # Attributes may have arguments, modifiers and other attributes;
+                # stop at the previous declaration/body rather than a line break.
+                prefix = code[: match.start()]
+                boundary = max(prefix.rfind("}"), prefix.rfind("{"), prefix.rfind(";"))
+                if re.search(r"@Model\b", prefix[boundary + 1 :]):
+                    yield "intents-swiftdata-entity", match.start()
+            if conforms(match[0], "AppIntent"):
+                for query in re.finditer(r"@Query\b", code[opening + 1 : closing]):
+                    yield "intents-query-in-intent", opening + 1 + query.start()
+
+    siri = framework_import(code, "SiriEvaluations")
+    if siri:
+        yield from matches(
+            "evals-deprecated-siri-metric",
+            r"\.(?:intentsPass|foundEntitiesPass|onScreenEntitiesPass|siriResponsePass|skillsLoadedPass)\b",
+        )
+        if not {"UITests", "UITest"} & set(Path(relative).parts[:-1]):
+            yield "evals-siri-unit-target", siri.start()
+        if re.search(r"\.evaluates\s*\(", code) and not re.search(r"\.serialized\b", code):
+            yield from matches("evals-siri-parallel", r"\.evaluates\s*\(")
+    if siri or framework_import(code, "Evaluations"):
+        if not re.search(r"\binferenceFailureCount\b", code):
+            yield from matches("evals-unchecked-errors", r"\.evaluates\s*\(")
+
+
+def trailing_closure(code, pairs, opening):
+    if opening in pairs and code[opening] == "(":
+        match = re.compile(r"\s*\{").match(code, pairs[opening] + 1)
+        return match.end() - 1 if match and match.end() - 1 in pairs else None
+    return opening if opening in pairs and code[opening] == "{" else None
+
+
+def toolbar_hits(code, pairs):
+    toolbar = re.compile(r"\.(toolbar)\s*(?=[({])|\b(ToolbarItemGroup)\s*(?=[({])")
+    token = re.compile(
+        r"\b(ToolbarItemGroup|ToolbarItem|Button|Spacer)\s*(?=[({])"
+        r"|\.\s*(fixedSpace\b|visibilityPriority(?=\s*\())"
+        r"|(?<![#.])\b(if|else|switch|for)\b|[({\[]"
+    )
+
+    def keyboard_placement(opening):
+        # Keyboard accessory bars stay with the keyboard on iPhone Duo.
+        return any(
+            label == "placement"
+            and re.fullmatch(r"\s*(?:ToolbarItemPlacement)?\.keyboard\s*", code[start:stop])
+            for label, start, stop in call_arguments(code, pairs, opening)
+        )
+
+    def contents(opening, closing):
+        """Count explicit entries, skipping nested labels, menus and action closures."""
+        count = 0
+        spacers = []
+        has_priority = False
+        branch = None
+        branch_count = 0
+        skip_to = opening + 1
+        for match in token.finditer(code, skip_to, closing):
+            pos = match.start()
+            if pos < skip_to:
+                continue
+            kind = match[1] or match[2]
+            if match[3]:
+                branch = match[3]
+            elif kind is None:
+                skip_to = pairs.get(pos, pos) + 1
+                if branch and match[0] == "{" and pos in pairs:
+                    children, child_spacers, child_priority = contents(pos, pairs[pos])
+                    # A branch may replace its neighbour. Count only the largest one.
+                    if branch != "switch":
+                        branch_count = max(branch_count, children)
+                    spacers.extend(child_spacers)
+                    has_priority |= child_priority
+                    branch = None
+            elif branch:
+                continue
+            elif kind in {"Spacer", "fixedSpace"}:
+                spacers.append(pos)
+            elif kind == "visibilityPriority":
+                has_priority = True
+            elif kind == "Button":
+                count += 1
+            else:
+                brace = trailing_closure(code, pairs, match.end())
+                if keyboard_placement(match.end()):
+                    if brace is not None:
+                        skip_to = pairs[brace] + 1
+                    continue
+                if brace is None:
+                    count += kind == "ToolbarItem"
+                    continue
+                children, child_spacers, child_priority = contents(brace, pairs[brace])
+                spacers.extend(child_spacers)
+                if kind == "ToolbarItemGroup":
+                    count += children
+                    has_priority |= child_priority
+                elif not child_spacers:
+                    count += 1
+                skip_to = pairs[brace] + 1
+        return count + branch_count, spacers, has_priority
+
+    for match in toolbar.finditer(code):
+        opening = trailing_closure(code, pairs, match.end())
+        if opening is None or (match[2] and keyboard_placement(match.end())):
+            continue
+        closing = pairs[opening]
+        count, spacers, has_priority = contents(opening, closing)
+        for pos in spacers:
+            yield "toolbar-manual-spacer", pos
+        if match[1] and count >= 4 and not has_priority:
+            yield "toolbar-no-visibility-priority", match.start()
+
+
+def new_hits(code, relative):
+    pairs = delimiter_pairs(code)
+    expressions = list(chains(code, pairs))
+    yield from component_hits(code, pairs, expressions)
+    yield from api_hits(code, relative, pairs)
+    yield from toolbar_hits(code, pairs)
+
+    def matches(rule, pattern):
+        for match in re.finditer(pattern, code):
+            yield rule, match.start()
+
+    # These identify APIs/types rather than incidental words in comments or strings.
+    yield from matches("geometry-reader", r"\bGeometryReader\s*(?:\(|\{)")
+    yield from matches(
+        "legacy-haptics", r"\bUI(?:Impact|Selection|Notification)FeedbackGenerator\s*\("
+    )
+    yield from matches("custom-blur", r"\bUIVisualEffectView\s*\(")
+    yield from matches(
+        "fold-helper",
+        r"\b(?:struct|class|enum)\s+(?:\w*(?:Fold(?![a-z])|Hinge(?![a-z]))\w*)\b(?=[^{]*\{)",
+    )
+    # A property reference, optionally qualified, with no formatting/localization arguments.
+    yield from matches(
+        "backend-prose-text",
+        r"\bText\(\s*(?:[A-Za-z_]\w*\s*\.\s*)*(?:body|markdown|summary|comment|note|description)\s*\)",
+    )
+    yield from matches(
+        "light-font-weight",
+        r"\bFont\.(?:[^;{}\n]*?)\b(?:weight\s*:\s*|weight\s*\(\s*)\.(?:light|ultraLight|thin|heavy|black)\b",
+    )
+
+    # Deliberately exclude named chrome components from content-only heuristics.
+    chrome = re.compile(
+        r"(?:Chrome|Toolbar|TransportControls|PlayerControls|TabBar|NavigationBar|Background)$",
+        re.IGNORECASE,
+    )
+    declarations = list(re.finditer(r"\b(?:struct|class|var|func)\s+(\w+)[^{\n]*\{", code))
+
+    def content_at(pos):
+        if chrome.search(Path(relative).stem):
+            return False
+        return not any(
+            m.start() <= pos < pairs.get(m.end() - 1, -1) and chrome.search(m[1])
+            for m in declarations
+        )
+
+    for name, start, base_end, end, modifiers in expressions:
+        by_name = {m[0]: m for m in modifiers}
+        base = code[start:base_end]
+        if name in {"Text", "Label"}:
+            for mod, pos, opening, stop in modifiers:
+                text = code[opening:stop]
+                if mod in {"font", "fontWeight"} and re.search(
+                    r"\.(?:light|ultraLight|thin|heavy|black)\b", text
+                ):
+                    yield "light-font-weight", pos
+            if {"tracking", "kerning"} & by_name.keys():
+                upper = by_name.get("textCase")
+                if (upper and re.search(r"\.uppercase\b", code[upper[2] : upper[3]])) or re.search(
+                    r"\.uppercased\s*\(", base
+                ):
+                    yield "uppercase-label", upper[1] if upper else start
+        for mod, pos, opening, stop in modifiers:
+            text = code[opening:stop]
+            if mod in {"tint", "foregroundStyle", "fill", "background"} and content_at(pos):
+                # Only the actual style argument; nested child content has its own chain.
+                if text.startswith("(") and re.search(
+                    r"(?<![\w])(?:Color)?\.(?:purple|indigo|teal|mint|pink|cyan|brown)\b", text
+                ):
+                    yield "decorative-hue", pos
+            if mod == "blur" and re.search(r"\bradius\s*:", text) and content_at(pos):
+                yield "custom-blur", pos
+            if (
+                mod == "animation"
+                and ".repeatForever" not in text
+                and re.search(r"\.(?:easeInOut|easeIn|easeOut|linear)\s*\(\s*duration\s*:", text)
+                and re.search(r"\bvalue\s*:", text)
+            ):
+                yield "duration-animation", pos
+            if mod == "trim" and name == "Circle" and re.search(r"\bfrom\s*:", text):
+                yield "hand-drawn-progress", pos
+            if (
+                mod == "frame"
+                and name in {"Rectangle", "RoundedRectangle", "Capsule"}
+                and re.search(
+                    r"\bwidth\s*:[^,)]*\*[^,)]*\b\w*(?:progress|fraction|percent|completion)\w*\b|\bwidth\s*:[^,)]*\b\w*(?:progress|fraction|percent|completion)\w*\b[^,)]*\*",
+                    text,
+                    re.IGNORECASE,
+                )
+            ):
+                yield "hand-drawn-progress", pos
+        background = by_name.get("background")
+        if background and content_at(background[1]):
+            text = code[background[2] : background[3]]
+            material = re.search(MATERIAL, text)
+            border = any(
+                m[0] in {"overlay", "border"}
+                and (m[0] == "border" or re.search(r"\.stroke(?:Border)?\s*\(", code[m[2] : m[3]]))
+                for m in modifiers
+            )
+            # Don't flag material in a descendant view inside a background closure.
+            if (
+                material
+                and border
+                and (code[background[2]] == "(" or re.search(rf"\.fill\s*\(\s*{MATERIAL}", text))
+            ):
+                yield "material-on-content", background[1]
+        if (
+            name == "ForEach"
+            and re.search(r"\bButton\s*[({]", base)
+            and re.search(r"\b\w*(?:selection|selected)\w*\s*=\s*\w+", base, re.IGNORECASE)
+            and re.search(
+                r"\b(?:Capsule|RoundedRectangle)\s*\(|\.clipShape\s*\(\s*\.(?:capsule|rect)\b", base
+            )
+            and re.search(r"(?:==|\?)", base)
+        ):
+            yield "custom-segmented-control", start
+        if "offset" in by_name and any(
+            m[0] in {"gesture", "simultaneousGesture", "highPriorityGesture"}
+            and re.search(r"\bDragGesture\s*\(", code[m[2] : m[3]])
+            and re.search(r"\.translation\s*\.height\b", code[m[2] : m[3]])
+            for m in modifiers
+        ):
+            offset = by_name["offset"]
+            if re.search(r"\by\s*:", code[offset[2] : offset[3]]):
+                yield "custom-drawer", offset[1]
+
+    # Explicit animation transactions are interactive when they mutate state.
+    for match in re.finditer(r"\bwithAnimation\s*\(", code):
+        opening = code.find("(", match.start())
+        closing = pairs.get(opening)
+        if closing is None:
+            continue
+        args = code[opening : closing + 1]
+        brace = re.match(r"\s*\{", code[closing + 1 :])
+        if (
+            brace
+            and ".repeatForever" not in args
+            and re.search(r"\.(?:easeInOut|easeIn|easeOut|linear)\s*\(\s*duration\s*:", args)
+        ):
+            body_start = closing + brace.end()
+            body = code[body_start : pairs.get(body_start, body_start)]
+            if re.search(r"\.(?:toggle|insert|remove|append)\s*\(|\b\w+(?:\.\w+)*\s*=(?!=)", body):
+                yield "duration-animation", match.start()
+
+    hidden = list(
+        re.finditer(
+            r"\.toolbar\s*\(\s*\.hidden\s*\)|\.(?:toolbar|toolbarVisibility)\s*\(\s*\.hidden\s*,[^)]*\.navigationBar\b[^)]*\)|\.navigationBarHidden\s*\(\s*true\s*\)",
+            code,
+        )
+    )
+    title_row = any(
+        name == "HStack"
+        and re.search(r"\b(?:Text|Label)\s*\(", code[start:end])
+        and re.search(
+            r"\.font\s*\(\s*\.(?:largeTitle|title\d?|headline)|\.font\s*\(\s*\.system\s*\([^)]*\b(?:bold|semibold)\b",
+            code[start:end],
+        )
+        for name, start, _, end, _ in expressions
+    )
+    if title_row:
+        for match in hidden:
+            yield "custom-nav-header", match.start()
+
+    # Only navigation-shell decisions guarded by the horizontal size class.
+    aliases = {"horizontalSizeClass"}
+    aliases.update(
+        m[1]
+        for m in re.finditer(
+            r"@Environment\s*\(\s*\\\.horizontalSizeClass\s*\)\s*(?:private\s+)?var\s+(\w+)", code
+        )
+    )
+    size_name = "(?:" + "|".join(map(re.escape, sorted(aliases))) + ")"
+    condition = rf"(?:\b{size_name}\s*==\s*\.regular\b|\.regular\s*==\s*{size_name}\b)"
+    for match in re.finditer(condition, code):
+        tail = code[match.end() :]
+        branch = re.match(r"\s*\{", tail)
+        if branch:
+            opening = match.end() + branch.end() - 1
+            region = code[opening + 1 : pairs.get(opening, opening)]
+        else:
+            # Ternary sidebar/tab placement or a named shell predicate.
+            region = tail.split("\n", 1)[0] if re.match(r"\s*\?", tail) else ""
+        if re.search(r"\bNavigationSplitView\b|\.sidebarAdaptable\b|\.sidebar\b", region):
+            yield "size-class-shell", match.start()
+
+    # The inverse shape: `if sizeClass == .compact { TabShell() } else { SidebarShell() }`, where the
+    # split view may live in another type.
+    compact = rf"(?:\b{size_name}\s*==\s*\.compact\b|\.compact\s*==\s*{size_name}\b)"
+    for match in re.finditer(compact, code):
+        branch = re.match(r"\s*\{", code[match.end() :])
+        if not branch:
+            continue
+        opening = match.end() + branch.end() - 1
+        closing = pairs.get(opening, opening)
+        alternative = re.match(r"\s*else\s*\{", code[closing + 1 :])
+        if not alternative:
+            continue
+        other = closing + 1 + alternative.end() - 1
+        region = code[other + 1 : pairs.get(other, other)]
+        if re.search(
+            r"\bNavigationSplitView\b|\.sidebarAdaptable\b|\b\w*(?:Sidebar|SplitView)\w*\s*\(",
+            region,
+        ):
+            yield "size-class-shell", match.start()
+
+    # A Bool property built from the size class, then used to choose the shell (one app's
+    # `usesTabBar`, 2026-12-19): the comparison and the branch live in different places.
+    either = (
+        rf"\b{size_name}\s*==\s*\.(?:compact|regular)\b|\.(?:compact|regular)\s*==\s*{size_name}\b"
+    )
+    for prop in re.finditer(r"\bvar\s+(\w+)\s*:\s*Bool\s*\{", code):
+        opening = prop.end() - 1
+        if not re.search(either, code[opening + 1 : pairs.get(opening, opening)]):
+            continue
+        for use in re.finditer(rf"\bif\s+!?{re.escape(prop.group(1))}\b[^{{\n]*\{{", code):
+            first = use.end() - 1
+            closing = pairs.get(first, first)
+            alternative = re.match(r"\s*else\s*\{", code[closing + 1 :])
+            regions = [code[first + 1 : closing]]
+            if alternative:
+                other = closing + 1 + alternative.end() - 1
+                regions.append(code[other + 1 : pairs.get(other, other)])
+            if any(
+                re.search(
+                    r"\bNavigationSplitView\b|\.sidebarAdaptable\b|\b\w*(?:Sidebar|SplitView)\w*\s*\(",
+                    region,
+                )
+                for region in regions
+            ):
+                yield "size-class-shell", use.start()
+
+
+def fingerprint(rule, relative, line):
+    normalized = " ".join(line.split())
+    return hashlib.sha1(f"{rule}\0{relative}\0{normalized}".encode()).hexdigest()[:12]
+
+
+def skill_scalar(value):
+    """Read single-line YAML strings; collections and block scalars aren't skills fields.
+
+    String contents are necessary here: these rules validate runtime SKILL.md data,
+    not Swift identifiers. Quoting never turns a multiline description into valid data.
+    """
+    value = value.strip()
+    if value.startswith("#"):
+        return ""
+    if value.startswith('"'):
+        # JSON escapes are also valid YAML escapes; handle YAML-only escapes too.
+        yaml_escapes = {
+            "0": "\0",
+            "a": "\a",
+            "v": "\v",
+            "e": "\x1b",
+            " ": " ",
+            "N": "\x85",
+            "_": "\xa0",
+            "L": "\u2028",
+            "P": "\u2029",
+        }
+        match = re.fullmatch(r'"((?:[^"\\]|\\.)*)"\s*(?:#.*)?', value)
+        if not match:
+            raise ValueError("malformed quoted YAML scalar")
+        inner = re.sub(r"\\([0ave N_LP])", lambda m: json.dumps(yaml_escapes[m[1]])[1:-1], match[1])
+        inner = re.sub(r"\\x([0-9a-fA-F]{2})", r"\\u00\1", inner)
+        inner = re.sub(
+            r"\\U([0-9a-fA-F]{8})", lambda m: json.dumps(chr(int(m[1], 16)))[1:-1], inner
+        )
+        return json.loads('"' + inner + '"')
+    if value.startswith("'"):
+        match = re.fullmatch(r"'((?:[^']|'')*)'\s*(?:#.*)?", value)
+        if not match:
+            raise ValueError("malformed quoted YAML scalar")
+        return match[1].replace("''", "'")
+    value = re.split(r"\s+#", value, maxsplit=1)[0].rstrip()
+    if value.startswith(
+        ("|", ">", "[", "]", "{", "}", ",", "&", "*", "!", "%", "@", "`")
+    ) or re.search(r":(?:\s|$)|^[-?:](?:\s|$)", value):
+        raise ValueError("expected a single-line YAML string")
+    if value in {"~", "null", "Null", "NULL"}:
+        return ""
+    return value
+
+
+def skill_hits(repo, bundle, seen):
+    skills = bundle / "Skills"
+    if not skills.is_dir():
+        yield (
+            "app-skill-format",
+            skills.relative_to(repo).as_posix(),
+            1,
+            "Missing Skills directory.",
+        )
+        return
+    for folder in sorted(skills.iterdir()):
+        if folder.name in SKIP_DIRS:
+            continue
+        if not folder.is_dir():
+            yield (
+                "app-skill-format",
+                folder.relative_to(repo).as_posix(),
+                1,
+                "Skills must contain skill directories.",
+            )
+            continue
+        path = folder / "SKILL.md"
+        relative = path.relative_to(repo).as_posix()
+        for root, dirs, names in os.walk(folder):
+            dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
+            for name in sorted(names):
+                extra = Path(root) / name
+                if extra != path:
+                    yield (
+                        "app-skill-format",
+                        extra.relative_to(repo).as_posix(),
+                        1,
+                        "Only SKILL.md is allowed inside a skill folder.",
+                    )
+        if not path.is_file():
+            yield "app-skill-format", relative, 1, "Missing SKILL.md."
+            continue
+        source = path.read_text(errors="replace")
+        lines = source.splitlines(keepends=True)
+        end = next((i for i in range(1, len(lines)) if lines[i].strip() == "---"), None)
+        if not lines or lines[0].strip() != "---" or end is None:
+            yield (
+                "app-skill-format",
+                relative,
+                1,
+                "Missing or malformed YAML frontmatter (--- ... ---).",
+            )
+            continue
+        fields = {}
+        frontmatter = textwrap.dedent("".join(lines[1:end])).splitlines()
+        for number, line in enumerate(frontmatter, 2):
+            if not line.strip() or line.lstrip().startswith("#"):
+                continue
+            entry = re.fullmatch(r"([^\s:]+)[ \t]*:(?:[ \t]+(.*))?\s*", line.rstrip("\r\n"))
+            if not entry:
+                yield (
+                    "app-skill-format",
+                    relative,
+                    number,
+                    "Malformed frontmatter; fields must be single-line YAML strings.",
+                )
+                continue
+            key = entry[1].strip("\"'")
+            if key not in {"name", "description"}:
+                yield "app-skill-format", relative, number, f"Unsupported frontmatter key: {key}."
+            if key in fields:
+                yield "app-skill-format", relative, number, f"Duplicate frontmatter key: {key}."
+            try:
+                value = skill_scalar(entry[2] or "")
+            except (ValueError, OverflowError):  # fmt: skip
+                value = ""
+                yield (
+                    "app-skill-format",
+                    relative,
+                    number,
+                    f"Malformed or multiline {key}; use a single-line YAML string.",
+                )
+            fields[key] = (value, number)
+        name, number = fields.get("name", ("", 1))
+        if (
+            not re.fullmatch(r"[a-z0-9]+(-[a-z0-9]+)*", name)
+            or len(name) > 64
+            or name != folder.name
+        ):
+            yield (
+                "app-skill-format",
+                relative,
+                number,
+                "Name must match its folder, use lowercase hyphenated words, and be at most 64 characters.",
+            )
+        if name:
+            if name in seen:
+                yield (
+                    "app-skill-format",
+                    relative,
+                    number,
+                    f"Duplicate skill name: {name} (also in {seen[name]}).",
+                )
+            else:
+                seen[name] = relative
+        description, number = fields.get("description", ("", 1))
+        if (
+            not description.strip()
+            or len(description) > 1024
+            or any(char in description for char in "\n\r\x85\u2028\u2029")
+        ):
+            yield (
+                "app-skill-format",
+                relative,
+                number,
+                "Description must be nonempty, single-line, and at most 1024 characters.",
+            )
+        body = "".join(lines[end + 1 :])
+        if len(body) > 10000:
+            yield (
+                "app-skill-format",
+                relative,
+                1,
+                "Skill body must be at most 10000 characters.",
+            )
+        for match in re.finditer(r"\b[A-Z]\w*Intent\b", body):
+            yield (
+                "app-skill-type-names",
+                relative,
+                end + 2 + body.count("\n", 0, match.start()),
+                None,
+            )
+
+
+def compatibility_setting_lines(path):
+    key = "UIDesignRequiresCompatibility"
+    if path.suffix == ".plist" and (path.stem.endswith("Info") or path.stem.startswith("Info-")):
+        data = path.read_bytes()
+        try:
+            info = plistlib.loads(data)
+        except (plistlib.InvalidFileException, ExpatError, ValueError):  # fmt: skip
+            return
+        value = info.get(key) if isinstance(info, dict) else None
+        if value is True or (isinstance(value, str) and value.lower() in {"true", "yes"}):
+            # XML gives a useful source location. A binary plist has no line numbers.
+            source = data.decode(errors="replace")
+            source = re.sub(
+                r"<!--.*?-->", lambda m: re.sub(r"[^\n]", " ", m[0]), source, flags=re.DOTALL
+            )
+            match = re.search(rf"<key>\s*{key}\s*</key>", source)
+            yield source.count("\n", 0, match.start()) + 1 if match else 1
+    elif (
+        path.name in {"project.yml", "project.yaml", "project.pbxproj"}
+        or path.suffix == ".xcconfig"
+    ):
+        source = path.read_text(errors="replace")
+        if path.suffix in {".yml", ".yaml"}:
+            separator, ending = ":", r"(?:#.*)?$"
+        else:
+            source = lexical_views(source)[0]
+            separator = "="
+            ending = ";" if path.suffix == ".pbxproj" else "$"
+        pattern = (
+            rf"^[ \t]*(?P<key_quote>[\"']?)INFOPLIST_KEY_{key}(?:\[[^\]\n]+\])*"
+            rf"(?P=key_quote)[ \t]*{separator}[ \t]*(?P<quote>[\"']?)(?i:true|yes)(?P=quote)"
+            rf"[ \t]*{ending}"
+        )
+        for match in re.finditer(pattern, source, re.MULTILINE):
+            yield source.count("\n", 0, match.start()) + 1
+
+
+# System surfaces an app can ship, as named in DESIGN_LANGUAGE.md "System surfaces".
+# Each pattern finds the surface in production code; a surface with no reliable code signal
+# (App Clips, Wallet) is only checked through the table.
+SURFACES = {
+    "Siri and App Intents": r"(?:[:,]\s*AppIntent\b|@AppIntent\b)",
+    "App Shortcuts": r"\bAppShortcutsProvider\b",
+    "Siri AI tools": r"(?:@AppIntent\s*\(\s*\.tool\b|\bToolIntent\b|\bGenerableEntity\b)",
+    "Spotlight": r"\b(?:IndexedEntity|CSSearchableIndex|CSSearchableItem)\b",
+    # Controls and Live Activities share WidgetBundle/Widget; only these configurations are widgets.
+    "Widgets": r"\b(?:StaticConfiguration|AppIntentConfiguration|IntentConfiguration)\s*\(",
+    "Controls": r"\bControlWidget\b",
+    "Live Activities": r"\bActivityAttributes\b",
+    "Notifications": r"\bUNUserNotificationCenter\b",
+    "Sharing": r"\b(?:ShareLink|UIActivityViewController)\b",
+    "Handoff": r"(?:\.userActivity\s*\(|\bisEligibleForHandoff\b)",
+    "Focus filters": r"\bSetFocusFilterIntent\b",
+    "Alarms": r"\b(?:AlarmManager|import\s+AlarmKit)\b",
+    "Now Playing": r"\b(?:MPNowPlayingInfoCenter|MediaSessionRepresentable|MediaSession)\b",
+    "Visual Intelligence": r"\bSemanticContentDescriptor\b",
+    "Apple Intelligence": r"\b(?:import\s+FoundationModels|ImagePlaygroundSheet|imagePlaygroundSheet|ImageCreator)\b",
+}
+SURFACE_DECISIONS = {"adopt", "skip", "later"}
+
+
+def surface_key(name):
+    return re.sub(r"[^a-z]", "", name.lower())
+
+
+def design_language(repo):
+    """The app's DESIGN_LANGUAGE.md: at the repo root, or under docs/."""
+    return next(
+        (p for p in (repo / "DESIGN_LANGUAGE.md", repo / "docs/DESIGN_LANGUAGE.md") if p.is_file()),
+        None,
+    )
+
+
+def surface_plan(repo):
+    """{surface key: (decision, line)} from DESIGN_LANGUAGE.md's System surfaces table, or None."""
+    path = design_language(repo)
+    if path is None:
+        return None
+    lines = path.read_text(errors="replace").splitlines()
+    start = next(
+        (i for i, line in enumerate(lines) if re.match(r"#{2,3}\s+System surfaces\b", line)), None
+    )
+    if start is None:
+        return None
+    plan = {}
+    for number, line in enumerate(lines[start + 1 :], start + 2):
+        if re.match(r"#{1,3}\s", line):
+            break
+        cells = [c.strip().strip("*") for c in line.strip().strip("|").split("|")]
+        if len(cells) >= 2 and cells[1].strip().lower() in SURFACE_DECISIONS:
+            plan[surface_key(cells[0])] = (cells[1].strip().lower(), number)
+    return plan
+
+
+def surface_hits(repo, production):
+    """Yield findings comparing shipped surfaces with the app's recorded plan."""
+    shipped = {}
+    for name, pattern in SURFACES.items():
+        for relative, code in production:
+            match = re.search(pattern, code)
+            if match:
+                shipped[name] = (relative, code.count("\n", 0, match.start()) + 1)
+                break
+    for path in sorted(repo.rglob("Info.plist")):
+        if SKIP_DIRS & set(path.relative_to(repo).parts) or "Sharing" in shipped:
+            continue
+        if "com.apple.share-services" in path.read_text(errors="replace"):
+            shipped["Sharing"] = (path.relative_to(repo).as_posix(), 1)
+    plan = surface_plan(repo)
+    if plan is None:
+        if shipped:
+            relative, number = next(iter(shipped.values()))
+            names = ", ".join(shipped)
+            yield "surfaces-plan", relative, number, f"Ships {names} with no System surfaces table."
+        return
+    for name, (relative, number) in shipped.items():
+        decision = plan.get(surface_key(name), (None, 0))[0]
+        if decision != "adopt":
+            state = f"recorded as {decision.title()}" if decision else "not in the table"
+            yield "surfaces-unplanned", relative, number, f"{name} ships but is {state}."
+    built = {surface_key(name) for name in shipped}
+    known = {surface_key(name) for name in SURFACES}
+    for key, (decision, number) in plan.items():
+        if decision == "adopt" and key in known and key not in built:
+            label = next(n for n in SURFACES if surface_key(n) == key)
+            yield (
+                "surfaces-plan",
+                design_language(repo).relative_to(repo).as_posix(),
+                number,
+                f"{label} is Adopt but not built yet.",
+            )
+
+
+def repo_hits(repo, files):
+    """Yield (rule, relative file, line, optional message) for cross-file checks."""
+    production = []
+    has_evals = False
+    for path, relative in files:
+        code = lexical_views(path.read_text(errors="replace"))[1]
+        has_evals |= bool(framework_import(code, "Evaluations"))
+        if not TEST_HINT.search(relative):
+            production.append((relative, code))
+
+    def first_site(pattern):
+        for relative, code in production:
+            if framework_import(code, "FoundationModels"):
+                match = re.search(pattern, code)
+                if match:
+                    return relative, code.count("\n", 0, match.start()) + 1
+        return None
+
+    session = first_site(r"\bLanguageModelSession\s*\(")
+    if session and not any(
+        re.search(r"\.\s*availability\b|\bisAvailable\b", code) for _, code in production
+    ):
+        yield "fm-no-availability", *session, None
+    pcc = first_site(r"\bPrivateCloudComputeLanguageModel\b")
+    # Entitlements are XML data: this check deliberately needs string contents.
+    if pcc and not any(
+        "com.apple.developer.private-cloud-compute" in path.read_text(errors="replace")
+        for path in repo.rglob("*.entitlements")
+        if not SKIP_DIRS & set(path.relative_to(repo).parts)
+    ):
+        yield "fm-pcc-entitlement", *pcc, None
+    if not has_evals:
+        for relative, code in production:
+            match = framework_import(code, "FoundationModels")
+            if match:
+                yield "fm-no-evals", relative, code.count("\n", 0, match.start()) + 1, None
+                break
+    yield from surface_hits(repo, production)
+    seen = {}
+    for root, dirs, names in os.walk(repo):
+        dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
+        for name in names:
+            path = Path(root) / name
+            relative = path.relative_to(repo).as_posix()
+            if not TEST_HINT.search(relative):
+                for number in compatibility_setting_lines(path):
+                    yield "design-requires-compatibility", relative, number, None
+        for name in dirs[:]:
+            if name.endswith(".skillsbundle"):
+                yield from skill_hits(repo, Path(root) / name, seen)
+
+
+def make_finding(rule, relative, number, line, message=None):
+    spec = BY_ID[rule]
+    # A skill can have several independent format problems on the same line.
+    identity = (
+        line + " " + message
+        if message and rule in {"app-skill-format", "surfaces-unplanned", "surfaces-plan"}
+        else line
+    )
+    return dict(
+        rule=rule,
+        severity=spec["severity"],
+        file=relative,
+        line=number,
+        fingerprint=fingerprint(rule, relative, identity),
+        message=message or spec["why"],
+        fix=spec["fix"],
+    )
+
+
+def scan(repo, only=None):
+    allow = exceptions(repo)
+    findings = []
+    files = list(swift_files(repo, include_tests=True))
+    contexts = {}
+    scanned = 0
+    for path, relative in files:
+        source = path.read_text(errors="replace")
+        lines = source.splitlines()
+        starts = [0] + [m.end() for m in re.finditer("\n", source)]
+        clean, code, comments = lexical_views(source)
+        test_file = bool(TEST_HINT.search(relative))
+        if test_file and not any(
+            framework_import(code, framework)
+            for framework in ("FoundationModels", "AppIntents", "Evaluations", "SiriEvaluations")
+        ):
+            continue
+        scanned += 1
+        inline = {}
+        contexts[relative] = (lines, inline)
+
+        def line_at(pos):
+            return bisect.bisect_right(starts, pos)
+
+        def emit(rule, number, message=None):
+            if only and rule != only and rule != INVALID_ALLOW:
+                return
+            if rule != INVALID_ALLOW:
+                if any(fnmatch.fnmatch(relative, glob) for glob in allow.get(rule, [])):
+                    return
+                if rule in inline.get(number, set()) or rule in inline.get(number - 1, set()):
+                    return
+            line = lines[number - 1]
+            findings.append(make_finding(rule, relative, number, line, message))
+
+        for pos, comment in comments:
+            for match in re.finditer(r"\bdesign-lint:allow\b([^\n]*)", comment):
+                parts = match[1].strip().split(maxsplit=1)
+                number = line_at(pos)
+                if (
+                    len(parts) < 2
+                    or parts[0] not in BY_ID
+                    or parts[0] == INVALID_ALLOW
+                    or not parts[1].strip()
+                ):
+                    emit(
+                        INVALID_ALLOW,
+                        number,
+                        "Allow comment needs a known, suppressible rule and a nonempty reason.",
+                    )
+                else:
+                    inline.setdefault(number, set()).add(parts[0])
+        # A file that says why it is custom ("// native-check: tried <API>; <gap>")
+        # has answered the native-first advice on that topic (NATIVE_CHECK_TOPICS); the review judges it.
+        checks = [
+            comment
+            for _, comment in comments
+            if re.search(r"\bnative-check:\s*tried\s+\S.*;\s*\S", comment)
+        ]
+        native_checked = {
+            rule
+            for rule, topic in NATIVE_CHECK_TOPICS.items()
+            if any(re.search(topic, comment, re.IGNORECASE) for comment in checks)
+        }
+        # Retain the original line-oriented rules, including their ids.
+        for rule in RULES:
+            if test_file or "pattern" not in rule or (only and only != rule["id"]):
+                continue
+            for number, line in enumerate(clean.splitlines(), 1):
+                if re.search(rule["pattern"], line):
+                    # An ImageRenderer frame sizes an offscreen bitmap, not a layout column.
+                    if rule["id"] == "fixed-wide-frame" and "ImageRenderer(" in line:
+                        continue
+                    emit(rule["id"], number)
+        # Toolbar items span lines (`Button {` … `} label: {` … `Image(`), so this rule also runs
+        # over the whole file; offsets are preserved, and duplicates collapse below.
+        if not test_file and (not only or only == "icon-only-toolbar-item"):
+            for match in re.finditer(BY_ID["icon-only-toolbar-item"]["pattern"], clean):
+                emit("icon-only-toolbar-item", line_at(match.end() - 1))
+        if not test_file and (not only or only == "unknown-symbol"):
+            for number, name in unknown_symbols(clean):
+                emit(
+                    "unknown-symbol",
+                    number,
+                    f'SF Symbol "{name}" does not exist; it draws as nothing.',
+                )
+        if not test_file and (not only or only == "symbol-renamed"):
+            aliases = symbol_aliases()
+            if aliases:
+                for number, name in literal_symbols(clean):
+                    if name in aliases:
+                        emit(
+                            "symbol-renamed",
+                            number,
+                            f'SF Symbol "{name}" was renamed to "{aliases[name]}".',
+                        )
+        if not test_file and (
+            not only
+            or only
+            in {"symbol-resized", "image-only-button-label", "hand-built-close", "framed-button"}
+        ):
+            for rule, pos in symbol_design_hits(clean, code):
+                emit(rule, line_at(pos))
+        hits = api_hits(code, relative) if test_file else new_hits(code, relative)
+        for rule, pos in hits:
+            if rule in native_checked:
+                continue
+            emit(rule, line_at(pos))
+    for rule, relative, number, message in repo_hits(repo, files):
+        if only and rule != only:
+            continue
+        if any(fnmatch.fnmatch(relative, glob) for glob in allow.get(rule, [])):
+            continue
+        if relative in contexts:
+            lines, inline = contexts[relative]
+            if rule in inline.get(number, set()) or rule in inline.get(number - 1, set()):
+                continue
+        else:
+            path = repo / relative
+            lines = path.read_text(errors="replace").splitlines() if path.is_file() else []
+        line = lines[number - 1] if number <= len(lines) else ""
+        findings.append(make_finding(rule, relative, number, line, message))
+    # One finding per rule/source line, stable independently of line-number shifts.
+    unique = {(f["rule"], f["file"], f["line"], f["fingerprint"]): f for f in findings}
+    return sorted(unique.values(), key=lambda f: (f["rule"], f["file"], f["line"])), scanned
+
+
+def load_baseline(path):
+    if not path.exists():
+        return [], None
+    data = read_json(path)
+    if not isinstance(data, dict):
+        raise ValueError(f"{path}: baseline must be an object")
+    if data.get("version") != 2:
+        # The original format is a bare mapping of rule ids to integer counts.
+        counts = data.get("counts", data) if data.get("version") == 1 else data
+        counts = {k: v for k, v in counts.items() if k != "version"}
+        if not all(k in BY_ID and type(v) is int and v >= 0 for k, v in counts.items()):
+            raise ValueError(f"{path}: invalid version-1 count baseline")
+        return [], counts
+    entries = data.get("entries")
+    if not isinstance(entries, list):
+        raise ValueError(f"{path}: entries must be a list")
+    seen = set()
+    for index, entry in enumerate(entries):
+        label = f"{path}: entries[{index}]"
+        if not isinstance(entry, dict) or not all(
+            isinstance(entry.get(k), str) and entry[k].strip()
+            for k in ("rule", "file", "fingerprint", "reason", "added")
+        ):
+            raise ValueError(f"{label}: expected rule, file, fingerprint, reason and added")
+        if (
+            entry["rule"] not in BY_ID
+            or BY_ID[entry["rule"]]["severity"] != "error"
+            or entry["rule"] == INVALID_ALLOW
+        ):
+            raise ValueError(f"{label}: rule is not baselinable")
+        if not re.fullmatch(r"[0-9a-f]{12}", entry["fingerprint"]) or entry["fingerprint"] in seen:
+            raise ValueError(f"{label}: invalid or duplicate fingerprint")
+        seen.add(entry["fingerprint"])
+    return entries, None
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.add_argument("target", nargs="?")
+    parser.add_argument("--path", type=Path, help="the same folder, as an option")
+    parser.add_argument("--rule", choices=RULE_NAMES)
+    parser.add_argument("--rules", action="store_true")
+    parser.add_argument("--json", action="store_true", help="emit the shared lint JSON contract")
+    parser.add_argument("--summary", action="store_true", help="counts only")
+    parser.add_argument("--allow-empty", action="store_true")
+    parser.add_argument("--ratchet", action="store_true", help="remove stale identity entries")
+    parser.add_argument("--accept", nargs="+", metavar="FINGERPRINT")
+    parser.add_argument("--reason")
+    parser.add_argument("--migrate-baseline", action="store_true")
+    parser.add_argument(
+        "--init-baseline",
+        action="store_true",
+        help="first baseline for an app that has none: record current errors as known debt (needs --reason)",
+    )
+    args = parser.parse_args(argv)
+    if args.rules:
+        for rule in RULES:
+            print(
+                f"{rule['id']} [{rule['severity']}]\n    Why: {rule['why']}\n    Fix: {rule['fix']}"
+            )
+        return 0
+    if not args.target and not args.path:
+        parser.error("give the folder of an app: apple-design-lint path/to/MyApp")
+    if args.accept and (not args.reason or not args.reason.strip()):
+        parser.error("--accept requires --reason with nonempty text")
+    if args.reason and not (args.accept or args.init_baseline):
+        parser.error("--reason requires --accept")
+    if args.rule and (args.ratchet or args.migrate_baseline or args.accept or args.init_baseline):
+        parser.error("baseline writes require a full scan; remove --rule")
+    try:
+        app, repo = (
+            resolve(args.target, args.path)
+            if args.target
+            else (str(args.path), args.path.expanduser().resolve())
+        )
+        if not repo.is_dir():
+            raise ValueError(f"repository directory does not exist: {repo}")
+        findings, scanned = scan(repo, args.rule)
+        baseline_path = repo / ".design-lint-baseline.json"
+        entries, counts = load_baseline(baseline_path)
+        all_errors = {f["fingerprint"]: f for f in findings if f["severity"] == "error"}
+        errors = {fp: f for fp, f in all_errors.items() if f["rule"] != INVALID_ALLOW}
+        messages = []
+        can_write = True
+        if counts is not None:
+            if not args.migrate_baseline:
+                messages.append(
+                    "baseline needs migration: run --migrate-baseline after fixing count regressions"
+                )
+                can_write = False
+            else:
+                current_counts = Counter(f["rule"] for f in findings if f["severity"] == "error")
+                exceeded = [
+                    f"{rule}: {count} > {counts.get(rule, 0)}"
+                    for rule, count in sorted(current_counts.items())
+                    if count > counts.get(rule, 0)
+                ]
+                if exceeded:
+                    messages.append(
+                        "baseline migration refused; rules exceed v1 counts: " + ", ".join(exceeded)
+                    )
+                    can_write = False
+                else:
+                    reason = f"migrated from count baseline on {date.today().isoformat()}"
+                    entries = [
+                        dict(
+                            rule=f["rule"],
+                            file=f["file"],
+                            fingerprint=fp,
+                            reason=reason,
+                            added=date.today().isoformat(),
+                        )
+                        for fp, f in sorted(errors.items())
+                    ]
+        elif args.migrate_baseline:
+            raise ValueError("--migrate-baseline requires a version-1 count baseline")
+        if args.init_baseline:
+            if baseline_path.exists():
+                raise ValueError(
+                    "--init-baseline is only for an app with no baseline; use --ratchet or --accept"
+                )
+            if not (args.reason or "").strip():
+                raise ValueError("--init-baseline needs --reason")
+            entries = [
+                dict(
+                    rule=f["rule"],
+                    file=f["file"],
+                    fingerprint=fp,
+                    reason=args.reason.strip(),
+                    added=date.today().isoformat(),
+                )
+                for fp, f in sorted(errors.items())
+            ]
+        if args.accept:
+            unknown = set(args.accept) - errors.keys()
+            if unknown:
+                raise ValueError(
+                    "--accept expects current baselinable error fingerprints: "
+                    + ", ".join(sorted(unknown))
+                )
+            if can_write:
+                accepted = {e["fingerprint"] for e in entries}
+                for fp in sorted(set(args.accept) - accepted):
+                    f = errors[fp]
+                    entries.append(
+                        dict(
+                            rule=f["rule"],
+                            file=f["file"],
+                            fingerprint=fp,
+                            reason=args.reason.strip(),
+                            added=date.today().isoformat(),
+                        )
+                    )
+        known = {e["fingerprint"] for e in entries}
+        active_entries = (
+            entries if not args.rule else [e for e in entries if e["rule"] == args.rule]
+        )
+        stale = sorted({e["fingerprint"] for e in active_entries} - errors.keys())
+        if args.ratchet and can_write:
+            entries = [e for e in entries if e["fingerprint"] in errors]
+            stale = []
+        if can_write and (
+            args.ratchet or args.accept or args.migrate_baseline or args.init_baseline
+        ):
+            baseline_path.write_text(
+                json.dumps(
+                    dict(
+                        version=2,
+                        entries=sorted(
+                            entries, key=lambda e: (e["rule"], e["file"], e["fingerprint"])
+                        ),
+                    ),
+                    indent=2,
+                )
+                + "\n"
+            )
+        new = sorted(all_errors.keys() - known)
+        # Invalid allows are never accepted, even by a hand-edited baseline/config.
+        invalid = any(f["rule"] == INVALID_ALLOW for f in findings)
+        passed = not new and not invalid and (scanned > 0 or args.allow_empty) and not messages
+        report = dict(
+            app=app,
+            repo=str(repo),
+            scanned_files=scanned,
+            findings=findings,
+            new=new,
+            stale_baseline=stale,
+            messages=messages,
+            passed=bool(passed),
+        )
+        for message in messages:
+            print(message, file=sys.stderr)
+        if scanned == 0 and not args.allow_empty:
+            print(
+                "no Swift files scanned (use --allow-empty only for an intentional empty target)",
+                file=sys.stderr,
+            )
+        if args.json:
+            print(json.dumps(report, indent=2))
+        else:
+            for rule in RULES:
+                hits = [f for f in findings if f["rule"] == rule["id"]]
+                if not hits:
+                    continue
+                print(
+                    f"\n{rule['id']} [{rule['severity']}]: {len(hits)}\n    {rule['why']}\n    Fix: {rule['fix']}"
+                )
+                if not args.summary:
+                    for f in hits:
+                        state = " new" if f["fingerprint"] in new else ""
+                        said = "" if f["message"] == rule["why"] else f": {f['message']}"
+                        print(f"  {f['file']}:{f['line']}: {f['fingerprint']}{state}{said}")
+            if stale:
+                print("\nstale baseline (use --ratchet to remove): " + ", ".join(stale))
+            print(
+                f"\n{len(new)} new error(s), {sum(f['severity'] == 'advice' for f in findings)} advice; {scanned} Swift files in {repo}"
+            )
+            print("passed" if passed else "failed")
+        return 0 if passed else 1
+    except (ValueError, OSError) as exc:
+        parser.error(str(exc))
+
+
+if __name__ == "__main__":
+    if sys.version_info < (3, 11):  # noqa: UP036 - macOS ships an older python3
+        sys.exit("apple-design-lint needs Python 3.11 or newer (brew install python)")
+    sys.exit(main())

@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="980" height="431" viewBox="0 0 980 431" role="img" aria-label="Terminal: apple-design-lint on a SwiftUI screen finds a decorative gradient, a fixed font size, a frame sized to the main screen, and an SF Symbol called plus.cirle that does not exist. Each finding says how to fix it.">
+<rect x="0.5" y="0.5" width="979" height="430.0" rx="14" fill="#151B23" stroke="#3D444D"/>
+<path d="M0.5,40 H979.5" stroke="#3D444D"/>
+<circle cx="20" cy="20" r="6" fill="#FF5F57"/>
+<circle cx="38" cy="20" r="6" fill="#FEBC2E"/>
+<circle cx="56" cy="20" r="6" fill="#28C840"/>
+<text x="490.0" y="25" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="13" font-weight="500" fill="#9198A1" text-anchor="middle">apple-design-lint</text>
+<text x="22.0" y="70" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" fill="#9198A1" textLength="15.7" lengthAdjust="spacingAndGlyphs" xml:space="preserve">$ </text>
+<text x="37.7" y="70" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" fill="#F0F6FC" font-weight="600" textLength="180.1" lengthAdjust="spacingAndGlyphs" xml:space="preserve">apple-design-lint Trips</text>
+<text x="22.0" y="112" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" fill="#F85149" textLength="62.6" lengthAdjust="spacingAndGlyphs" xml:space="preserve">gradient</text>
+<text x="84.6" y="112" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" fill="#F0F6FC" textLength="156.6" lengthAdjust="spacingAndGlyphs" xml:space="preserve">  TripsView.swift:11</text>
+<text x="22.0" y="133" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" fill="#3FB950" textLength="446.3" lengthAdjust="spacingAndGlyphs" xml:space="preserve">  Fix: Use semantic Color backgrounds or an artwork mask.</text>
+<text x="22.0" y="175" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" fill="#F85149" textLength="117.5" lengthAdjust="spacingAndGlyphs" xml:space="preserve">fixed-font-size</text>
+<text x="139.4" y="175" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" fill="#F0F6FC" textLength="156.6" lengthAdjust="spacingAndGlyphs" xml:space="preserve">  TripsView.swift:10</text>
+<text x="22.0" y="196" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" fill="#3FB950" textLength="438.5" lengthAdjust="spacingAndGlyphs" xml:space="preserve">  Fix: Use Font text styles such as .body and .headline.</text>
+<text x="22.0" y="238" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" fill="#F85149" textLength="117.5" lengthAdjust="spacingAndGlyphs" xml:space="preserve">screen-or-idiom</text>
+<text x="139.4" y="238" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" fill="#F0F6FC" textLength="156.6" lengthAdjust="spacingAndGlyphs" xml:space="preserve">  TripsView.swift:17</text>
+<text x="22.0" y="259" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" fill="#3FB950" textLength="469.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve">  Fix: Use local geometry, size classes and reservedRegions.</text>
+<text x="22.0" y="301" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" fill="#F85149" textLength="109.6" lengthAdjust="spacingAndGlyphs" xml:space="preserve">unknown-symbol</text>
+<text x="131.6" y="301" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" fill="#F0F6FC" textLength="156.6" lengthAdjust="spacingAndGlyphs" xml:space="preserve">  TripsView.swift:14</text>
+<text x="22.0" y="322" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" fill="#9198A1" textLength="477.6" lengthAdjust="spacingAndGlyphs" xml:space="preserve">  SF Symbol &quot;plus.cirle&quot; does not exist; it draws as nothing.</text>
+<text x="22.0" y="343" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" fill="#3FB950" textLength="524.6" lengthAdjust="spacingAndGlyphs" xml:space="preserve">  Fix: Pick a real name from the SF Symbols app or the system list.</text>
+<text x="22.0" y="385" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" fill="#9198A1" textLength="305.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">5 new error(s), 1 advice; 1 Swift files</text>
+<text x="22.0" y="406" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" fill="#F85149" textLength="47.0" lengthAdjust="spacingAndGlyphs" xml:space="preserve">failed</text>
+</svg>

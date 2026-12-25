@@ -1,0 +1,332 @@
+#!/usr/bin/env python3
+"""Local copy of Apple's developer documentation, as Markdown, for the frameworks you pick.
+
+Agents read Apple's current text (not memory from
+before iOS 27) and learn when Apple changes a page. The HIG has its own
+copy (`hig`); this one covers frameworks: Foundation Models, Evaluations, App Intents,
+AppIntentsTesting, Siri evaluations, WidgetKit, ActivityKit, Core Spotlight, and Apple's "Updates"
+pages for them, SwiftUI and Xcode.
+
+  apple-docs sync [area...]   download the areas as Markdown and record what changed; leave
+                              REVIEW_NEEDED.md when an article or Updates page changed
+  apple-docs areas            the areas and the pages each starts from
+  apple-docs list [area]      pages in the copy
+  apple-docs show <slug>      print one page (e.g. foundationmodels--managing-the-context-window)
+  apple-docs search <words>   case-insensitive search (--area to narrow)
+
+The copy goes in ~/Library/Caches/apple-docs, or $APPLE_DOCS_DIR. Apple's pages are the source
+and Apple's copyright, so don't commit or republish it. Re-run sync after an OS or Xcode release. Symbol pages are kept for lookup; only articles, collections and Updates pages raise a
+review, since symbol pages change with every beta.
+"""
+
+import argparse
+import datetime as dt
+import difflib
+import importlib.machinery
+import importlib.util
+import json
+import re
+import sys
+import urllib.error
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+STALE_DAYS = 14
+REVIEW_NOTE = [
+    "Apple changed articles or Updates pages. Read the diffs in `CHANGES.md`, update your own",
+    "guidance, then delete this file.",
+]
+
+# Rendering is shared with the HIG copy.
+_loader = importlib.machinery.SourceFileLoader(
+    "hig", str(Path(__file__).resolve().with_name("hig"))
+)
+_spec = importlib.util.spec_from_loader("hig", _loader)
+hig = importlib.util.module_from_spec(_spec)
+_loader.exec_module(hig)
+
+OUT = hig.DOCS.expanduser()
+
+# area: roots crawled to `depth` link levels below each root (prefix-limited), plus single pages.
+AREAS = {
+    "foundation-models": {
+        "roots": ["/documentation/foundationmodels", "/documentation/evaluations"],
+        "pages": ["/documentation/updates/foundationmodels"],
+        "depth": 2,
+    },
+    "app-intents": {
+        "roots": [
+            "/documentation/appintents",
+            "/documentation/appintentstesting",
+            "/documentation/sirievaluations",
+        ],
+        "pages": ["/documentation/updates/appintents"],
+        "depth": 2,
+    },
+    "widgets": {
+        "roots": ["/documentation/widgetkit", "/documentation/activitykit"],
+        "pages": ["/documentation/updates/widgetkit", "/documentation/updates/activitykit"],
+        "depth": 2,
+    },
+    "spotlight": {
+        "roots": ["/documentation/corespotlight"],
+        "pages": ["/documentation/updates/corespotlight"],
+        "depth": 2,
+    },
+    "system-surfaces": {
+        "roots": [
+            "/documentation/coretransferable",
+            "/documentation/usernotifications",
+            "/documentation/alarmkit",
+            "/documentation/visualintelligence",
+            "/documentation/nowplaying",
+        ],
+        "pages": [
+            "/documentation/updates/usernotifications",
+            "/documentation/updates/visualintelligence",
+        ],
+        "depth": 2,
+    },
+    "platform-updates": {
+        "roots": [],
+        "pages": [
+            "/documentation/updates/swiftui",
+            "/documentation/updates/uikit",
+            "/documentation/updates/xcode",
+            "/documentation/updates/swiftdata",
+            "/documentation/updates/storekit",
+            "/documentation/updates/accessibility",
+        ],
+        "depth": 0,
+    },
+}
+MAX_PAGES = 900  # per area; a crawl that hits it says so
+REVIEW_ROLES = {"article", "collection", "collectionGroup", "overview", "sampleCode"}
+
+
+def feeds(spec):
+    """The doc of your own an area feeds, if you add one: AREAS[...]["guidance"] = "docs/x.md"."""
+    return f"`{spec['guidance']}`" if spec.get("guidance") else ""
+
+
+def arrow(target):
+    return f" -> {target}" if target else ""
+
+
+def slug_for(path):
+    return path.removeprefix("/documentation/").strip("/").replace("/", "--")
+
+
+def load(path):
+    try:
+        return path, json.loads(hig.fetch(hig.data_url(path)))
+    except (urllib.error.URLError, TimeoutError, ValueError) as error:
+        return path, error
+
+
+def crawl(area, spec):
+    pages, failed, truncated = {}, [], False
+    for root in spec["roots"]:
+        frontier, seen = [root], set()
+        for level in range(spec["depth"] + 1):
+            batch = [path for path in frontier if path not in seen and path not in pages]
+            seen.update(batch)
+            if len(pages) + len(batch) > MAX_PAGES:
+                batch = batch[: max(0, MAX_PAGES - len(pages))]
+                truncated = True
+            frontier = []
+            with ThreadPoolExecutor(max_workers=6) as pool:
+                for path, doc in pool.map(load, batch):
+                    if isinstance(doc, Exception):
+                        failed.append(f"{path}: {doc}")
+                        continue
+                    pages[path] = doc
+                    if level < spec["depth"]:
+                        frontier.extend(hig.child_paths(doc, root))
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        for path, doc in pool.map(load, spec["pages"]):
+            if isinstance(doc, Exception):
+                failed.append(f"{path}: {doc}")
+            else:
+                pages[path] = doc
+    return pages, failed, truncated
+
+
+def reviewable(path, doc):
+    if path.startswith("/documentation/updates/"):
+        return True
+    meta = doc.get("metadata", {})
+    return meta.get("role") in REVIEW_ROLES or path.count("/") == 2
+
+
+def sync(args):
+    chosen = args.areas or list(AREAS)
+    unknown = [a for a in chosen if a not in AREAS]
+    if unknown:
+        sys.exit(f"unknown area(s): {', '.join(unknown)}; see `apple-docs areas`")
+    stamp = dt.date.today().isoformat()
+    failures, review, total = 0, [], 0
+    for area in chosen:
+        spec = AREAS[area]
+        folder = OUT / area
+        first_sync = not folder.exists()
+        folder.mkdir(parents=True, exist_ok=True)
+        pages, failed, truncated = crawl(area, spec)
+        failures += len(failed)
+        total += len(pages)
+        missing_roots = [r for r in spec["roots"] + spec["pages"] if r not in pages]
+        if missing_roots:
+            failures += 1000  # a missing root or Updates page is never noise
+            print(f"{area}: could not read {', '.join(missing_roots)}", file=sys.stderr)
+        for line in failed:
+            print(f"failed: {line}", file=sys.stderr)
+        if truncated:
+            print(f"{area}: stopped at {MAX_PAGES} pages", file=sys.stderr)
+        diffs, new = [], []
+        for path, doc in sorted(pages.items()):
+            slug = slug_for(path)
+            text = hig.render(doc, hig.BASE + path)
+            target = folder / f"{slug}.md"
+            if not target.exists():
+                new.append(slug)
+            elif target.read_text() != text:
+                delta = [
+                    line
+                    for line in difflib.unified_diff(
+                        target.read_text().splitlines(), text.splitlines(), lineterm="", n=0
+                    )
+                    if line[:1] in "+-" and not line.startswith(("+++", "---"))
+                ]
+                diffs.append((slug, delta, reviewable(path, doc)))
+            target.write_text(text)
+        if not first_sync and (diffs or new):
+            log = OUT / "CHANGES.md"
+            entry = [f"## {stamp} {area}", ""]
+            entry += [f"- new page: {slug}" for slug in new[:100]]
+            for slug, delta, _ in diffs:
+                entry += [f"### {slug}", "", "```diff", *delta[:120], "```", ""]
+            previous = log.read_text().split("\n", 2)[2] if log.exists() else ""
+            log.write_text(
+                "# What Apple changed in the developer docs, by sync date (newest first)\n\n"
+                + "\n".join(entry)
+                + "\n"
+                + previous
+            )
+            watched = [slug for slug, _, flag in diffs if flag]
+            watched += [slug for slug in new if "--" not in slug or slug.startswith("updates--")]
+            if watched:
+                review.append((area, feeds(spec), sorted(set(watched))))
+        rows = "\n".join(
+            f"| [{(folder / f'{slug_for(p)}.md').read_text().splitlines()[0].lstrip('# ')}]"
+            f"({slug_for(p)}.md) |"
+            for p in sorted(pages)
+        )
+        (folder / "INDEX.md").write_text(
+            f"# {area}, local copy\n\nSynced {stamp} by `apple-docs sync`."
+            f"{f' Feeds {feeds(spec)}.' if feeds(spec) else ''}\n\n| Page |\n|---|\n{rows}\n"
+        )
+        print(f"{area}: {len(pages)} pages, {len(diffs)} changed, {len(new)} new")
+    if review:
+        note = OUT / "REVIEW_NEEDED.md"
+        lines = (
+            note.read_text().splitlines()
+            if note.exists()
+            else [
+                "# Guidance needs a review",
+                "",
+                *REVIEW_NOTE,
+                "",
+            ]
+        )
+        for area, guidance, slugs in review:
+            lines.append(f"- {stamp} {area}{arrow(guidance)}: {', '.join(slugs[:12])}")
+        note.write_text("\n".join(lines) + "\n")
+        print(f"guidance review needed: {', '.join(area for area, _, _ in review)}")
+    (OUT / "INDEX.md").write_text(
+        "# Apple developer docs, local copy\n\n"
+        + "\n".join(f"- [{area}]({area}/INDEX.md){arrow(feeds(AREAS[area]))}" for area in AREAS)
+        + "\n"
+    )
+    # A stray 403 on one symbol page is noise; a missing root or many failures is not.
+    if failures > max(3, total // 100):
+        sys.exit(f"{failures} page(s) failed to download")
+    if failures:
+        print(f"{failures} page(s) failed to download (tolerated)", file=sys.stderr)
+
+
+def page_files(area=None):
+    if not (OUT / "INDEX.md").exists():
+        sys.exit("no local copy yet: run `apple-docs sync`")
+    age = (dt.datetime.now() - dt.datetime.fromtimestamp((OUT / "INDEX.md").stat().st_mtime)).days
+    if age > STALE_DAYS:
+        print(
+            f"warning: the docs copy is {age} days old; run `apple-docs sync`",
+            file=sys.stderr,
+        )
+    if (OUT / "REVIEW_NEEDED.md").exists():
+        print(f"note: {OUT / 'REVIEW_NEEDED.md'} lists pages to review", file=sys.stderr)
+    folders = (
+        [OUT / area] if area else sorted(p for p in OUT.iterdir() if p.is_dir() and p.name != "hig")
+    )
+    return sorted(p for f in folders for p in f.glob("*.md") if p.name != "INDEX.md")
+
+
+def areas(_args):
+    for name, spec in AREAS.items():
+        roots = ", ".join(spec["roots"] + spec["pages"])
+        heading = f"{name:18} -> {spec['guidance']}" if spec.get("guidance") else name
+        print(f"{heading}\n{'':18}    {roots}")
+
+
+def listing(args):
+    for path in page_files(args.area):
+        print(f"{path.parent.name:18} {path.stem}")
+
+
+def show(args):
+    matches = [p for p in page_files() if p.stem == args.slug]
+    if not matches:
+        close = [p.stem for p in page_files() if args.slug.lower() in p.stem]
+        sys.exit(
+            f"no page '{args.slug}'" + (f"; did you mean: {', '.join(close[:12])}" if close else "")
+        )
+    sys.stdout.write(matches[0].read_text())
+
+
+def search(args):
+    pattern = re.compile(re.escape(" ".join(args.words)), re.IGNORECASE)
+    hits = 0
+    for path in page_files(args.area):
+        for number, line in enumerate(path.read_text().splitlines(), 1):
+            if pattern.search(line):
+                hits += 1
+                print(f"{path.stem}:{number}: {line.strip()[:300]}")
+    if not hits:
+        print("no match")
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    commands = parser.add_subparsers(dest="command", required=True)
+    run = commands.add_parser("sync")
+    run.add_argument("areas", nargs="*")
+    run.set_defaults(run=sync)
+    commands.add_parser("areas").set_defaults(run=areas)
+    pages = commands.add_parser("list")
+    pages.add_argument("area", nargs="?")
+    pages.set_defaults(run=listing)
+    one = commands.add_parser("show")
+    one.add_argument("slug")
+    one.set_defaults(run=show)
+    find = commands.add_parser("search")
+    find.add_argument("words", nargs="+")
+    find.add_argument("--area")
+    find.set_defaults(run=search)
+    args = parser.parse_args()
+    args.run(args)
+
+
+if __name__ == "__main__":
+    main()

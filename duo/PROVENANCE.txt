@@ -1,0 +1,6 @@
+duo-pose-helper.m
+  The HID event and the CMAngleManager use come from https://github.com/artemnovichkov/hinge
+  (skills/hinge/scripts/hinge_helper.m, revision 06cb720276281da7f1aadd3874acb0d0ae5eb2b5),
+  MIT, see licenses/LICENSE-hinge. This version only reads and sets the angle of the device you name.
+duo-tap.m
+  Original to this repository.

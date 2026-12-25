@@ -1,0 +1,454 @@
+#!/usr/bin/env python3
+"""Local copy of Apple's Human Interface Guidelines for agents.
+
+Lets agents read the HIG's real text
+(not a summary from memory) and see what Apple changed since the last sync.
+
+  hig sync            download every HIG page, the design-related technology
+                      overviews and the iPhone Duo tech talk transcripts as
+                      Markdown; print which pages changed
+  hig list            pages with their latest change-log date
+  hig show <slug>     print one page (e.g. designing-for-iphone-duo)
+  hig search <words>  case-insensitive search across the copy
+  hig changed [days]  pages whose change log has an entry in the last N days (default 120)
+
+The copy goes in ~/Library/Caches/apple-docs/hig, or $APPLE_DOCS_DIR/hig. It is for your
+own reference: Apple's pages are the source and Apple's copyright, so don't commit or
+republish it. Re-run `hig sync` after an OS or Xcode release.
+"""
+
+import argparse
+import datetime as dt
+import difflib
+import html
+import json
+import os
+import re
+import sys
+import urllib.error
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+DOCS = Path(os.environ.get("APPLE_DOCS_DIR") or Path.home() / "Library/Caches/apple-docs")
+OUT = DOCS.expanduser() / "hig"
+BASE = "https://developer.apple.com"
+HIG_INDEX = "/design/human-interface-guidelines"
+OVERVIEWS = [
+    "/documentation/technologyoverviews/liquid-glass",
+    "/documentation/technologyoverviews/adopting-liquid-glass",
+    "/documentation/technologyoverviews/preparing-your-app-for-iphone-duo",
+    "/documentation/technologyoverviews/adjusting-bar-behavior-on-iphone-duo",
+    "/documentation/technologyoverviews/interface-fundamentals",
+]
+# Pages your own design rules most likely quote. When Apple changes one, sync leaves
+# REVIEW_NEEDED.md behind, so a person or an agent re-reads it.
+WATCHED = {
+    "designing-for-iphone-duo",
+    "layout",
+    "materials",
+    "color",
+    "typography",
+    "motion",
+    "accessibility",
+    "tab-bars",
+    "toolbars",
+    "sidebars",
+    "sheets",
+    "search-fields",
+    "buttons",
+    "designing-for-tvos",
+    "designing-for-ios",
+    "focus-and-selection",
+    "top-shelf",
+    "remotes",
+    "playing-video",
+    "live-viewing-apps",
+    "images",
+    "gestures",
+    "design-principles",
+    "live-activities",
+    "widgets",
+    "overview-liquid-glass",
+    "overview-adopting-liquid-glass",
+    "overview-preparing-your-app-for-iphone-duo",
+    "overview-adjusting-bar-behavior-on-iphone-duo",
+}
+STALE_DAYS = 14
+REVIEW_NOTE = [
+    "Apple changed pages that design rules are often built on. Read the diffs in `CHANGES.md`,",
+    "update your own guidance, then delete this file.",
+]
+TALKS = {
+    "tech-talks/111461": "talk-bring-your-app-to-iphone-duo",
+    "tech-talks/111462": "talk-raise-the-bar",
+    "tech-talks/111463": "talk-strike-a-pose",
+    "tech-talks/111464": "talk-multiple-displays-and-scenes",
+    "tech-talks/111465": "talk-camera-experience-iphone-duo",
+    "tech-talks/111466": "talk-design-for-iphone-duo",
+}
+AGENT = "hig-sync/1.0"
+failures = 0
+
+
+def fetch(url, timeout=30):
+    request = urllib.request.Request(url, headers={"User-Agent": AGENT})
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        return response.read()
+
+
+def data_url(path):
+    return f"{BASE}/tutorials/data{path}.json"
+
+
+def inline(nodes, refs):
+    parts = []
+    for node in nodes or []:
+        kind = node.get("type")
+        if kind == "text":
+            parts.append(node.get("text", ""))
+        elif kind == "codeVoice":
+            parts.append(f"`{node.get('code', '')}`")
+        elif kind == "strong":
+            parts.append(f"**{inline(node.get('inlineContent'), refs)}**")
+        elif kind in ("emphasis", "newTerm"):
+            parts.append(f"*{inline(node.get('inlineContent'), refs)}*")
+        elif kind == "reference":
+            ref = refs.get(node.get("identifier"), {})
+            title = ref.get("title") or inline(node.get("overridingTitleInlineContent"), refs)
+            url = ref.get("url", "")
+            if url.startswith(HIG_INDEX + "/"):
+                parts.append(f"[{title}]({url.rsplit('/', 1)[1]}.md)")
+            elif url:
+                parts.append(f"[{title}]({url if url.startswith('http') else BASE + url})")
+            else:
+                parts.append(title or "")
+        elif kind == "image":
+            alt = (refs.get(node.get("identifier"), {}).get("alt") or "").strip()
+            if alt:
+                parts.append(f"[Image: {alt}]")
+        elif kind == "link":
+            parts.append(f"[{node.get('title', '')}]({node.get('destination', '')})")
+        elif "inlineContent" in node:
+            parts.append(inline(node["inlineContent"], refs))
+    return "".join(parts)
+
+
+def blocks(nodes, refs, depth=0):
+    out = []
+    pad = "  " * depth
+    for node in nodes or []:
+        kind = node.get("type")
+        if kind == "heading":
+            out.append(f"\n{'#' * (node.get('level', 2))} {node.get('text', '')}\n")
+        elif kind == "paragraph":
+            text = inline(node.get("inlineContent"), refs).strip()
+            if text:
+                out.append(f"{pad}{text}\n")
+        elif kind in ("unorderedList", "orderedList"):
+            for number, item in enumerate(node.get("items", []), 1):
+                body = blocks(item.get("content"), refs, depth + 1).strip()
+                mark = "-" if kind == "unorderedList" else f"{number}."
+                out.append(f"{pad}{mark} {body}\n")
+        elif kind == "aside":
+            label = node.get("name") or node.get("style", "Note")
+            body = blocks(node.get("content"), refs).strip().replace("\n", "\n> ")
+            out.append(f"> **{label.title()}:** {body}\n")
+        elif kind == "tabNavigator":
+            for tab in node.get("tabs", []):
+                body = blocks(tab.get("content"), refs).strip()
+                if body:
+                    out.append(f"{pad}*{tab.get('title', '')}:* {body}\n")
+        elif kind == "table":
+            rows = [
+                [blocks(cell, refs).strip().replace("\n", " ") for cell in row]
+                for row in node.get("rows", [])
+            ]
+            # DocC retains empty placeholder cells under spans. Coordinates are
+            # zero-based row_column; covered cells have a zero rowspan/colspan.
+            spans = node.get("extendedData", {})
+            for r, row in enumerate(rows):
+                for c, value in enumerate(row):
+                    span = spans.get(f"{r}_{c}", {})
+                    for covered_row in range(r, min(r + span.get("rowspan", 1), len(rows))):
+                        for covered_col in range(
+                            c, min(c + span.get("colspan", 1), len(rows[covered_row]))
+                        ):
+                            rows[covered_row][covered_col] = value
+            if rows:
+                out.append("| " + " | ".join(rows[0]) + " |")
+                out.append("|" + "---|" * len(rows[0]))
+                out.extend("| " + " | ".join(row) + " |" for row in rows[1:])
+                out.append("")
+        elif kind == "codeListing":
+            out.append(
+                f"```{node.get('syntax') or ''}\n" + "\n".join(node.get("code", [])) + "\n```\n"
+            )
+        elif kind == "links":
+            for identifier in node.get("items", []):
+                ref = refs.get(identifier, {})
+                if ref.get("title"):
+                    out.append(f"- {ref['title']}: {inline(ref.get('abstract'), refs)}")
+            out.append("")
+        elif kind == "row":
+            for column in node.get("columns", []):
+                out.append(blocks(column.get("content"), refs, depth))
+        elif kind == "termList":
+            for item in node.get("items", []):
+                term = inline(item.get("term", {}).get("inlineContent"), refs)
+                out.append(
+                    f"- **{term}**: {blocks(item.get('definition', {}).get('content'), refs).strip()}"
+                )
+        elif kind == "video":
+            alt = (refs.get(node.get("identifier"), {}).get("alt") or "").strip()
+            if alt:
+                out.append(f"{pad}[Video: {alt}]\n")
+        elif "content" in node:
+            out.append(blocks(node["content"], refs, depth))
+        elif "inlineContent" in node:
+            out.append(pad + inline(node["inlineContent"], refs) + "\n")
+    return "\n".join(out)
+
+
+def render(doc, source):
+    refs = doc.get("references", {})
+    title = doc.get("metadata", {}).get("title", "Untitled")
+    lines = [f"# {title}", "", f"Source: {source}", ""]
+    abstract = inline(doc.get("abstract"), refs).strip()
+    if abstract:
+        lines += [abstract, ""]
+    for section in doc.get("primaryContentSections", []):
+        lines.append(blocks(section.get("content"), refs))
+    for section in doc.get("topicSections", []):
+        lines.append(f"\n## {section.get('title', 'Topics')}\n")
+        for identifier in section.get("identifiers", []):
+            ref = refs.get(identifier, {})
+            if ref.get("title"):
+                lines.append(f"- {ref['title']}: {inline(ref.get('abstract'), refs)}")
+    text = "\n".join(lines)
+    return re.sub(r"\n{3,}", "\n\n", text).strip() + "\n"
+
+
+def child_paths(doc, prefix):
+    found = set()
+    for ref in doc.get("references", {}).values():
+        url = ref.get("url", "")
+        if ref.get("type") == "topic" and url.startswith(prefix + "/") and "#" not in url:
+            found.add(url)
+    return found
+
+
+def transcript(page):
+    match = re.search(r'<li class="supplement transcript[^"]*"[^>]*>(.*?)</li>', page, re.DOTALL)
+    if not match:
+        return ""
+    body = match.group(1)
+    body = re.sub(r"</p>|<br\s*/?>", "\n\n", body)
+    body = re.sub(r"<[^>]+>", "", body)
+    body = html.unescape(body)
+    body = re.sub(r"[ \t]+", " ", body)
+    return re.sub(r"\n\s*\n+", "\n\n", body).strip()
+
+
+def latest_change(text):
+    dates = []
+    for found in re.findall(r"\|\s*([A-Z][a-z]+ \d{1,2}, \d{4})\s*\|", text):
+        try:
+            dates.append(dt.datetime.strptime(found, "%B %d, %Y").date())
+        except ValueError:
+            pass
+    return max(dates) if dates else None
+
+
+def sync(_args):
+    global failures
+    failures = 0
+    OUT.mkdir(parents=True, exist_ok=True)
+    seen, queue, pages = set(), [HIG_INDEX], {}
+
+    def load(path):
+        try:
+            return path, json.loads(fetch(data_url(path)))
+        except (urllib.error.URLError, TimeoutError, ValueError) as error:
+            return path, error
+
+    while queue:
+        batch = [path for path in queue if path not in seen]
+        seen.update(batch)
+        queue = []
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            for path, doc in pool.map(load, batch):
+                if isinstance(doc, Exception):
+                    failures += 1
+                    print(f"failed: {path}: {doc}", file=sys.stderr)
+                    continue
+                pages[path] = doc
+                queue.extend(child_paths(doc, HIG_INDEX))
+    for path in OVERVIEWS:
+        path, doc = load(path)
+        if isinstance(doc, Exception):
+            failures += 1
+            print(f"failed: {path}: {doc}", file=sys.stderr)
+        else:
+            pages[path] = doc
+
+    changed, written = [], {}
+    for path, doc in sorted(pages.items()):
+        slug = "hig-home" if path == HIG_INDEX else path.rsplit("/", 1)[1]
+        if path in OVERVIEWS:
+            slug = "overview-" + slug
+        written[slug] = render(doc, BASE + path)
+    for talk, slug in TALKS.items():
+        url = f"{BASE}/videos/play/{talk}/"
+        try:
+            page = fetch(url).decode("utf-8", "replace")
+        except (urllib.error.URLError, TimeoutError) as error:
+            print(f"failed: {url}: {error}", file=sys.stderr)
+            continue
+        title = (
+            html.unescape(re.search(r"<title>([^<]*?) - ", page).group(1))
+            if "<title>" in page
+            else slug
+        )
+        text = transcript(page)
+        if text:
+            written[slug] = f"# {title} (Tech Talk transcript)\n\nSource: {url}\n\n{text}\n"
+        else:
+            print(f"no transcript found: {url}", file=sys.stderr)
+
+    stamp = dt.date.today().isoformat()
+    diffs = []
+    for slug, text in written.items():
+        target = OUT / f"{slug}.md"
+        if not target.exists():
+            changed.append(f"new      {slug}")
+        elif target.read_text() != text:
+            changed.append(f"changed  {slug}")
+            delta = [
+                line
+                for line in difflib.unified_diff(
+                    target.read_text().splitlines(), text.splitlines(), lineterm="", n=0
+                )
+                if line[:1] in "+-" and not line.startswith(("+++", "---"))
+            ]
+            diffs.append((slug, delta))
+        target.write_text(text)
+    first_sync = not (OUT / "INDEX.md").exists()
+    if diffs and not first_sync:
+        log = OUT / "CHANGES.md"
+        entry = [f"## {stamp}", ""]
+        for slug, delta in diffs:
+            entry += [f"### {slug}", "", "```diff", *delta[:200], "```", ""]
+        previous = log.read_text().split("\n", 2)[2] if log.exists() else ""
+        log.write_text(
+            "# What Apple changed, by sync date (newest first)\n\n" + "\n".join(entry) + previous
+        )
+        watched = sorted(slug for slug, _ in diffs if slug in WATCHED)
+        if watched:
+            note = OUT / "REVIEW_NEEDED.md"
+            lines = (
+                note.read_text().splitlines()
+                if note.exists()
+                else [
+                    "# Design guidance needs a review",
+                    "",
+                    *REVIEW_NOTE,
+                    "",
+                ]
+            )
+            lines += [f"- {stamp}: {slug}" for slug in watched]
+            note.write_text("\n".join(lines) + "\n")
+            print(f"guidance review needed: {', '.join(watched)}")
+    rows = []
+    for slug in sorted(written):
+        change = latest_change(written[slug])
+        first = written[slug].splitlines()[0].lstrip("# ")
+        rows.append(f"| [{first}]({slug}.md) | {change or ''} |")
+    (OUT / "INDEX.md").write_text(
+        f"# Apple HIG, local copy\n\nSynced {stamp} by `hig sync`. "
+        "Apple's pages are the source; this is a reading copy for agents.\n\n"
+        "| Page | Latest change-log entry |\n|---|---|\n" + "\n".join(rows) + "\n"
+    )
+    print(f"{len(written)} pages in {OUT}")
+    print("\n".join(changed) if changed else "no page changed since the last sync")
+    if failures:
+        sys.exit(f"{failures} page(s) failed to download")
+
+
+def page_files():
+    index = OUT / "INDEX.md"
+    if not index.exists():
+        sys.exit("no local copy yet: run `hig sync`")
+    age = (dt.datetime.now() - dt.datetime.fromtimestamp(index.stat().st_mtime)).days
+    if age > STALE_DAYS:
+        print(f"warning: the HIG copy is {age} days old; run `hig sync`", file=sys.stderr)
+    if (OUT / "REVIEW_NEEDED.md").exists():
+        print(
+            f"note: Apple changed pages your design rules may use; see {OUT / 'REVIEW_NEEDED.md'}",
+            file=sys.stderr,
+        )
+    return sorted(
+        path
+        for path in OUT.glob("*.md")
+        if path.name not in ("INDEX.md", "CHANGES.md", "REVIEW_NEEDED.md")
+    )
+
+
+def listing(_args):
+    for path in page_files():
+        text = path.read_text()
+        print(f"{path.stem:44} {latest_change(text) or ''}")
+
+
+def show(args):
+    target = OUT / f"{args.slug}.md"
+    if not target.exists():
+        close = [path.stem for path in page_files() if args.slug in path.stem]
+        sys.exit(
+            f"no page '{args.slug}'" + (f"; did you mean: {', '.join(close)}" if close else "")
+        )
+    sys.stdout.write(target.read_text())
+
+
+def search(args):
+    pattern = re.compile(re.escape(" ".join(args.words)), re.IGNORECASE)
+    hits = 0
+    for path in page_files():
+        for number, line in enumerate(path.read_text().splitlines(), 1):
+            if pattern.search(line):
+                hits += 1
+                print(f"{path.stem}:{number}: {line.strip()[:300]}")
+    if not hits:
+        print("no match")
+
+
+def changed(args):
+    cutoff = dt.date.today() - dt.timedelta(days=args.days)
+    for path in page_files():
+        change = latest_change(path.read_text())
+        if change and change >= cutoff:
+            print(f"{change}  {path.stem}")
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("sync").set_defaults(run=sync)
+    commands.add_parser("list").set_defaults(run=listing)
+    one = commands.add_parser("show")
+    one.add_argument("slug")
+    one.set_defaults(run=show)
+    find = commands.add_parser("search")
+    find.add_argument("words", nargs="+")
+    find.set_defaults(run=search)
+    recent = commands.add_parser("changed")
+    recent.add_argument("days", nargs="?", type=int, default=120)
+    recent.set_defaults(run=changed)
+    args = parser.parse_args()
+    args.run(args)
+
+
+if __name__ == "__main__":
+    main()

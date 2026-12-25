@@ -1,0 +1,26 @@
+#!/bin/zsh
+# Touch an iPhone Duo simulator's INNER (unfolded) screen from the command line.
+#   duo-tap <udid> tap|double X Y | hold X Y SECS | drag X1 Y1 X2 Y2 [steps] [hold]
+# X and Y are landscape points on that screen (951x669; override with W= H=).
+# A screenshot of it: xcrun simctl io <udid> screenshot --display=3 out.png
+set -e
+src=${0:A:h}/../duo/duo-tap.m
+cache=${XDG_CACHE_HOME:-$HOME/Library/Caches}/duo-pose; mkdir -p $cache
+key=$({ cat $src; xcodebuild -version 2>/dev/null; } | shasum -a 256 | cut -c1-20)
+B=$cache/duo-tap-$key
+if [[ ! -x $B ]]; then
+  clang -fobjc-arc -framework Foundation -framework AppKit $src -o $B.tmp.$$ && mv $B.tmp.$$ $B
+fi
+usage() { echo "usage: duo-tap <udid> tap|double X Y | hold X Y SECS | drag X1 Y1 X2 Y2 [steps] [hold]" >&2; exit 64; }
+(( $# >= 4 )) || usage
+U=$1 m=$2; shift 2
+W=${W:-951}; H=${H:-669}
+# The panel is portrait underneath, so landscape points are turned a quarter.
+nx() { printf "%.4f" $(( $2 / $H.0 )); }
+ny() { printf "%.4f" $(( 1 - $1 / $W.0 )); }
+case $m in
+  tap|double) $B $U 32 $(nx $1 $2) $(ny $1 $2) $m ;;
+  hold) (( $# >= 3 )) || usage; $B $U 32 $(nx $1 $2) $(ny $1 $2) hold $3 ;;
+  drag) (( $# >= 4 )) || usage; $B $U 32 $(nx $1 $2) $(ny $1 $2) drag $(nx $3 $4) $(ny $3 $4) ${5:-20} ${6:-0.05} ;;
+  *) usage ;;
+esac

@@ -1,0 +1,31 @@
+#!/bin/bash
+# Fold an iPhone Duo simulator, or read its hinge angle, from the command line. No Device Hub
+# window or Accessibility permission, and it works with the Mac's screen locked.
+#   duo-pose closed|half|open|get|<degrees> <udid>     (or DUO_UDID=<udid> duo-pose open)
+set -euo pipefail
+usage() { echo "Usage: duo-pose closed|half|open|get|<0-180> <simulator-udid>" >&2; exit 64; }
+case "${1:-}" in
+  closed) angle=0 ;; half) angle=110 ;; open) angle=180 ;; get) angle=get ;;
+  ''|*[!0-9.]*) usage ;; *) angle=$1 ;;
+esac
+device="${2:-${DUO_UDID:-}}"
+[[ -n "$device" ]] || usage
+export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}"
+here="$(cd -- "$(dirname -- "$(readlink -f "${BASH_SOURCE[0]}")")/../duo" && pwd)"
+src="$here/duo-pose-helper.m"
+cache="${XDG_CACHE_HOME:-$HOME/Library/Caches}/duo-pose"
+mkdir -p "$cache"
+key="$( { cat "$src"; xcrun --sdk iphonesimulator --show-sdk-build-version; printf '%s' "$DEVELOPER_DIR"; } | shasum -a 256 | cut -c1-20)"
+helper="$cache/duo-pose-$key"
+if [[ ! -x "$helper" ]]; then
+  tmp="$helper.tmp.$$"; trap 'rm -f "$tmp"' EXIT
+  xcrun --sdk iphonesimulator clang -arch arm64 -mios-simulator-version-min=27.1 -O2 -fobjc-arc \
+    -o "$tmp" "$src" -framework Foundation -framework CoreFoundation -framework IOKit -framework CoreMotion
+  codesign -f -s - "$tmp" >/dev/null 2>&1
+  mv "$tmp" "$helper"; trap - EXIT
+fi
+# The simulator must already be booted; this never boots, shuts down or erases anything.
+# The hinge sometimes needs a second event (seen once going 110° -> 180°); retry once.
+xcrun simctl spawn "$device" "$helper" "$angle" || { sleep 1; xcrun simctl spawn "$device" "$helper" "$angle"; }
+# The display switch follows the angle; give it time to settle.
+[[ "$angle" == get ]] || sleep 3
